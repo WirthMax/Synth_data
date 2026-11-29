@@ -135,13 +135,13 @@ def _logu(rng, lo, hi):
 
 
 def _geometry_bounds():
-    """Sampling AND normalisation bounds of the five geometry scalars. RADIUS keeps its class
+    """Sampling AND normalisation bounds of the five geometry scalars. RADIUS keeps its legacy
     bounds (voxels); ELONG is cfg.WIDE_PRIOR["ELONG"] = [0.5, 10], the true long:short ratio (it
-    was [0.6, 12] of the old elong^1.5 stretch, i.e. needles up to 41:1); the rest keep their class
-    bounds."""
-    g = CellGeometry()
-    lo = {k: _bounds(g, k)[0] for k in GEOM_KEYS}
-    hi = {k: _bounds(g, k)[1] for k in GEOM_KEYS}
+    was [0.6, 12] of the old elong^1.5 stretch, i.e. needles up to 41:1); the rest keep their legacy
+    bounds. "Legacy" means cfg.LEGACY_GEOM_BOUNDS, the class bounds frozen when v4 began: v4 may
+    open a CellGeometry bound, and a stored u must keep meaning the same value."""
+    lo = {k: float(cfg.LEGACY_GEOM_BOUNDS[k][0]) for k in GEOM_KEYS}
+    hi = {k: float(cfg.LEGACY_GEOM_BOUNDS[k][1]) for k in GEOM_KEYS}
     lo["ELONG"], hi["ELONG"] = _ELONG_OVERRIDE or cfg.WIDE_PRIOR["ELONG"]
     return lo, hi
 
@@ -895,7 +895,6 @@ def _build_flexible_world(rng, *, curriculum, dyes, n_noise_kinds, dapi_name, ma
     # cell types: geometry from the TypeSet, expression as ABSOLUTE brightness (10^level) on the
     # positive markers. amp is pinned to 1, so render_marker's amp x level is exactly the brightness.
     types = {}
-    g0 = CellGeometry()
     # the tile's counterstain brightness (one staining run, one exposure): types sit around it
     d_lo, d_hi = _cfg.DAPI_BRIGHT
     half = 10.0 ** (0.5 * _cfg.DAPI_TYPE_DECADES)
@@ -911,8 +910,10 @@ def _build_flexible_world(rng, *, curriculum, dyes, n_noise_kinds, dapi_name, ma
                 NUC_ELONG=(1.0 if rng.random() < wp["p_nuc_round"] else _logu(rng, *wp["NUC_ELONG"])),
                 NUC_ROUGH=float(rng.uniform(*wp["NUC_ROUGH"])),
                 NUC_BETA=float(rng.uniform(*wp["NUC_BETA"])),
-                NUC_CORR=float(rng.uniform(g0.NUC_CORR.lo, g0.NUC_CORR.hi)),
-                NUC_OFFSET=float(rng.uniform(g0.NUC_OFFSET.lo, g0.NUC_OFFSET.hi)),
+                # legacy bounds, not the class's: v4 may open a CellGeometry bound (see
+                # cfg.LEGACY_GEOM_BOUNDS) and these draws must not move with it
+                NUC_CORR=float(rng.uniform(*_cfg.LEGACY_GEOM_BOUNDS["NUC_CORR"])),
+                NUC_OFFSET=float(rng.uniform(*_cfg.LEGACY_GEOM_BOUNDS["NUC_OFFSET"])),
                 RIM=float(rng.uniform(*wp["RIM"])),
                 ALIGN=(1.0 if rng.random() < wp["p_type_aligned"] else float(rng.uniform(0.0, 1.0))))
         geom = CellGeometry(**gk)

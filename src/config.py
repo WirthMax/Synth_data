@@ -48,6 +48,32 @@ def set_field(n):
     TISSUE_VOL = (TISSUE_VOL[0], n, n)
     N_CAND = int(round(2500 * n * n / FIELD_REF ** 2))
 
+# which tissue builder runs. "legacy" is the star-shaped cells thinned at one MIN_DIST and packed by
+# the GROW tessellation (scene.build_scene), bit-identical to every run up to run16; "partition" is
+# v4: compartments, the shape grammar and the volume-constrained partition (src/geometry/). Legacy
+# stays the default until the partition engine's Phase 6 review is accepted.
+GEOMETRY_ENGINES = ("legacy", "partition")
+GEOMETRY_ENGINE = "legacy"
+
+
+def set_engine(name):
+    """Choose the tissue builder for this process (`run_v3.py gen --engine`)."""
+    global GEOMETRY_ENGINE
+    if name not in GEOMETRY_ENGINES:
+        raise ValueError(f"unknown geometry engine {name!r}; choose one of {GEOMETRY_ENGINES}")
+    GEOMETRY_ENGINE = name
+
+
+# The CellGeometry bounds exactly as they stood when v4 began (2026-11-27, src at a6e8766). The
+# legacy prior (flexible_types._geometry_bounds, the per-type nuisance draws), the theta v3
+# normalisation built on it and the legacy per-cell clips (scene.cell_geometry) read THESE, never
+# the class. v4 may open a class bound -- NUC_FRAC down to 0.02 for a 150 um adipocyte -- and
+# neither a legacy draw nor a stored u may move with it: u = 0.5 must keep meaning the same
+# nucleus in every bundle ever written.
+LEGACY_GEOM_BOUNDS = dict(RADIUS=(4.0, 48.0), ELONG=(0.3, 15.0), ROUGH=(0.0, 0.50),
+                          BETA=(0.5, 4.0), NUC_FRAC=(0.10, 0.80), NUC_ELONG=(0.3, 5.0),
+                          NUC_CORR=(0.0, 1.0), NUC_OFFSET=(0.0, 1.0))
+
 # frozen noise fields
 N_POOLS = 12
 # Beyond the bank, fields are reused at a deterministic shift

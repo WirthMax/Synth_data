@@ -392,8 +392,9 @@ def lift_slab(sub, shift, n_ext=None, fill=0):
     return np.where(bad, np.asarray(fill, sub.dtype), out)
 
 
-def lift_project(sub, z_um, shift, n_ext, opt, fluorophore=None):
+def lift_project(sub, z_um, shift, n_ext, opt, fluorophore=None, wavelength_um=None):
     """psf_project a slab whose columns have been displaced. To be used instead of psf_project.
+    `wavelength_um` passes straight through (see psf_project).
     """
     nz = np.asarray(sub).shape[0]
     n_ext = _n_ext(shift, n_ext)
@@ -402,5 +403,5 @@ def lift_project(sub, z_um, shift, n_ext, opt, fluorophore=None):
     lifted = lift_slab(pre, shift, n_ext)
     n_tot = lifted.shape[0]
     out = psf_project(lifted, extend_z(z_um, n_ext, opt.um_per_pz), opt, fluorophore,
-                      weights=np.ones(n_tot))
+                      weights=np.ones(n_tot), wavelength_um=wavelength_um)
     return out * np.float32(n_tot / float(w0.sum()))

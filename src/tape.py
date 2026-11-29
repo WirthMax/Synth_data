@@ -111,6 +111,21 @@ class Tape(object):
         self.matrix_noise = rng.standard_normal((n_field, *shape), dtype=np.float32)
         self.matrix_gate = rng.standard_normal((n_field, *shape), dtype=np.float32)
 
+    def side_rng(self, stream):
+        """A v4 side stream for this tape's seed, by name (geometry.rng.SIDE_STREAMS: "materials",
+        "rbc", "stain", "brightfield", "prep", ...). The 700x pattern above, with the ids kept in
+        one registry so two families can never share a stream. Never touches self.rng: every v4
+        draw lives off the main stream, so every legacy render stays bit-identical."""
+        from geometry.rng import side_rng
+        return side_rng(self.seed, stream)
+
+    def rng_for(self, stream, *key):
+        """A generator for one STRUCTURE (a cell, a branch path, a graph element) on a v4 side
+        stream: the same key always gives the same draws however many other structures theta
+        creates. See geometry.rng."""
+        from geometry.rng import rng_for
+        return rng_for(self.seed, stream, *key)
+
     def drawArtifacts(self, shape=(40, 160, 160), n_cand=256, n_mark=64, n_mode=16,
                       n_t=512, n_lm=21):
         """RNG for Fussel and Aggregate"""

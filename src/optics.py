@@ -57,10 +57,18 @@ def psf_kernels(opt, nxy, wavelength_um, z_um):
     return ks
 
 
-def psf_project(slice_vol, z_um, optics, fluorophore = None, weights = None):
+def psf_project(slice_vol, z_um, optics, fluorophore = None, weights = None, wavelength_um = None):
+    """Image a cut slab: each plane through its own depth-dependent PSF, depth-weighted MEAN.
+
+    The wavelength is named directly by `wavelength_um` (a brightfield band, an absorber's peak --
+    anything that is not a row of the fluorophore table), else looked up from `fluorophore`, else
+    the objective's default. Linear in the volume, which is what lets per-plane section weights
+    and per-plane absorbance be multiplied in before the call.
+    """
     nz = slice_vol.shape[0]
     # the dye is a property of the marker, so the caller hands it over directly
-    wavelength_um = optics.wavelength_um if fluorophore is None else FLUOROPHORES[fluorophore]
+    if wavelength_um is None:
+        wavelength_um = optics.wavelength_um if fluorophore is None else FLUOROPHORES[fluorophore]
     w = quad_weights(nz) if weights is None else np.asarray(weights, float)
     # the widest PSF is the plane furthest from focus: half the slab plus the focal offset
     nxy = psf_support_px(opt = optics, thickness_um = float(np.ptp(z_um)) + optics.um_per_pz
@@ -87,8 +95,12 @@ def _cov_thresh(cov, mask_pct):
             k = int(np.searchsorted(csum, mask_pct * csum[-1])) 
             return flat[min(k, flat.size - 1)]
         
-def mask_collapse(mask, z_um, opt=None, mask_pct=0.95, keep_largest = True):
+def mask_collapse(mask, z_um, opt=None, mask_pct=0.95, keep_largest = True, periodic=False):
     """The honest 2D footprint of a 3D object seen through the exact optics.
+
+    `periodic` (the partition engine's tile wraps in y and x): pieces of one id that touch across
+    opposite edges are ONE piece when keeping the largest, so a cell crossing the tile edge keeps
+    both halves -- without it the smaller half, rendered in the image, was labelled background.
     """
     mask = np.asarray(mask)
     # empty tile: nothing is labelled. Return an honest empty footprint -- without this the
@@ -125,9 +137,31 @@ def mask_collapse(mask, z_um, opt=None, mask_pct=0.95, keep_largest = True):
                 continue
             cc, k = ndi.label(m)
             if k > 1:
+                if periodic:
+                    cc = _join_across_edges(cc, k)
                 main = 1 + int(np.argmax(np.bincount(cc.ravel())[1:]))
                 out[m & (cc != main)] = 0
     return out, covs.sum(0)
+
+
+def _join_across_edges(cc, k):
+    """Relabel 2D components so those touching across row 0 / H-1 or column 0 / W-1 share one
+    id (the smallest root): connectivity on a periodic tile."""
+    parent = np.arange(k + 1)
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for a, b in ((cc[0, :], cc[-1, :]), (cc[:, 0], cc[:, -1])):
+        both = (a > 0) & (b > 0)
+        for p, q in zip(a[both], b[both]):
+            rp, rq = find(int(p)), find(int(q))
+            if rp != rq:
+                parent[max(rp, rq)] = min(rp, rq)
+    roots = np.array([find(i) for i in range(k + 1)])
+    return roots[cc]
 
 
 ### DETECTOR

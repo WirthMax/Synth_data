@@ -377,7 +377,7 @@ def cell_fields(rho_c, phi_c, r_c, rho_n=None, phi_n=None, r_n=None, rim=1.5, gr
     return out
 
 
-def territory_edge_distance(labels, spacing):
+def territory_edge_distance(labels, spacing, periodic=False):
     """Distance (lateral voxels) from every voxel to the nearest CELL BOUNDARY actually realised in
     the packed tissue: a voxel is a boundary voxel if any of its six neighbours carries another
     label (another cell, or the gap), and gets distance 0.
@@ -388,7 +388,16 @@ def territory_edge_distance(labels, spacing):
     same-type neighbours were separated by their nuclei alone -- the model then learned "cell =
     region around a nucleus". The block faces are NOT boundaries: a cell cut by the edge of the
     volume continues outside it, so no membrane is drawn along the tile border. One EDT for the
-    whole block (~10 ms); every cell reads its own patch of it."""
+    whole block (~10 ms); every cell reads its own patch of it.
+
+    `periodic` (the partition engine, whose tile wraps in y and x): the lateral faces ARE
+    neighbours of each other, so the labels are wrap-padded by up to 128 voxels a side before the
+    transform -- exact for every distance under 42 um."""
+    if periodic:
+        ny, nx = labels.shape[1], labels.shape[2]
+        py, px = min(ny, 128), min(nx, 128)
+        padded = np.pad(labels, ((0, 0), (py, py), (px, px)), mode="wrap")
+        return territory_edge_distance(padded, spacing)[:, py:py + ny, px:px + nx]
     edge = np.zeros(labels.shape, bool)
     for ax in range(labels.ndim):
         a = [slice(None)] * labels.ndim
@@ -586,10 +595,13 @@ def cell_geometry(base, ttape, i, tg, n_dir=None, S=0.0, align=0.0):
     end-on). It is then turned toward the tile's grain (TissueGeometry.AXIS_*, by AXIS_ALIGN x the
     type's ALIGN) and, inside a structure, on toward the local director.
     """
+    # clipped to the LEGACY bounds (cfg.LEGACY_GEOM_BOUNDS), not the class's: v4 may open a
+    # CellGeometry bound, and a legacy cell whose jitter used to be clipped must stay clipped
+    lb = cfg.LEGACY_GEOM_BOUNDS
     r = float(np.clip(base.RADIUS.v * np.exp(tg.SIZE_SIGMA.v * ttape["z_size"][i]),
-                      base.RADIUS.lo, base.RADIUS.hi))
+                      *lb["RADIUS"]))
     nf = float(np.clip(base.NUC_FRAC.v * np.exp(tg.NUC_FRAC_SIGMA.v * ttape["z_nucfrac"][i]),
-                       base.NUC_FRAC.lo, base.NUC_FRAC.hi))
+                       *lb["NUC_FRAC"]))
     o = ttape["u_orient3"][i]
 
     p, z = np.arccos(np.clip(1.0 - 2.0 * float(o[0]), -1.0, 1.0)), 2.0 * np.pi * float(o[1])
@@ -605,8 +617,7 @@ def cell_geometry(base, ttape, i, tg, n_dir=None, S=0.0, align=0.0):
         d = tdir.slerp_axis(d, n_dir, a)
     polar = float(np.rad2deg(np.arccos(np.clip(d[2], -1.0, 1.0))))
     azim = float(np.rad2deg(np.arctan2(d[1], d[0])) % 360.0)
-    ne = float(np.clip(nuc_elong_fit(base.NUC_ELONG.v, base.ELONG.v, nf),
-                       base.NUC_ELONG.lo, base.NUC_ELONG.hi))
+    ne = float(np.clip(nuc_elong_fit(base.NUC_ELONG.v, base.ELONG.v, nf), *lb["NUC_ELONG"]))
     return dataclasses.replace(base, RADIUS=r, NUC_FRAC=nf, NUC_ELONG=ne, POLAR_DEG=float(polar),
                                AZIM_DEG=float(azim), ROLL_DEG=float(360.0 * o[2]))
 
@@ -799,6 +810,89 @@ def build_tissue_V2(tape, ARCH, TG, shape, base_geom, spacing, Panel, CellTypes,
     `background` is the tile's hidden shared signal (flexible_types.sample_background): markers no
     channel OWNS but every channel sees a share of. Each is rendered per cell like a real marker,
     at the cell type's own level, and the volumes come back under info["bg_vols"].
+
+    Since v4 (2026-11-27) this is the two halves called in order -- `build_scene` (what is where:
+    typing and geometry) and `render_agents` (what each cell looks like in each contrast agent) --
+    so a second modality can render the SAME scene without re-running the geometry. Same
+    arguments, same return value, bit-identical (tests/test_if_regression.py).
+    """
+    labels, nuc_labels, types, info = build_scene(
+        tape=tape, ARCH=ARCH, TG=TG, shape=shape, base_geom=base_geom, spacing=spacing,
+        CellTypes=CellTypes, Fractions=Fractions, um_per_vox=um_per_vox, L=L, l_min=l_min,
+        rule=rule, compositions=compositions)
+    out, tau_img = render_agents(
+        tape=tape, labels=labels, types=types, info=info, shape=shape, spacing=spacing,
+        Panel=Panel, CellTypes=CellTypes, um_per_vox=um_per_vox, L=L, l_min=l_min,
+        pool_bank=pool_bank, background=background)
+    return out, labels, nuc_labels, tau_img, types, info
+
+
+def build_scene(tape, ARCH, TG, shape, base_geom, spacing, CellTypes, Fractions, um_per_vox,
+                L=4, l_min=2, rule=None, compositions=None):
+    """The scene: architecture, seeds, types, and every cell's realised territory and nucleus.
+
+    Nothing here looks at a marker or a dye -- it is the part of the tissue every modality shares.
+    Returns (labels, nuc_labels, types, info): the 3D cell-id volume (0 = no cell), the nucleus
+    ids, {cell id: type name}, and the bookkeeping the appearance pass and the labels need
+    (geoms, fits, slices, centres, the architecture field, support). Seeding and typing
+    (`seed_scene`) are shared; the packing dispatches on cfg.GEOMETRY_ENGINE: "legacy" is the
+    GROW tessellation below, "partition" the volume-constrained partition of src/geometry/
+    (geometry.dropin, v4 Phase 2: the same seeds, types and star shapes, packed to exact volumes).
+    """
+    if cfg.GEOMETRY_ENGINE not in cfg.GEOMETRY_ENGINES:
+        raise ValueError(f"cfg.GEOMETRY_ENGINE = {cfg.GEOMETRY_ENGINE!r}; use cfg.set_engine() "
+                         f"with one of {cfg.GEOMETRY_ENGINES}.")
+    S = seed_scene(tape=tape, ARCH=ARCH, TG=TG, shape=shape, base_geom=base_geom,
+                   spacing=spacing, CellTypes=CellTypes, Fractions=Fractions,
+                   um_per_vox=um_per_vox, L=L, l_min=l_min, rule=rule, compositions=compositions)
+    keep, xyz, sup = S["keep"], S["xyz"], S["sup"]
+    extra = {}
+    if cfg.GEOMETRY_ENGINE == "partition":
+        from geometry import dropin
+        P = dropin.pack_partition(tape=tape, S=S, TG=TG, shape=shape, spacing=spacing,
+                                  L=L, l_min=l_min)
+        labels, nuc_labels = P["labels"], P["nuc_labels"]
+        geoms, slices, centres_w, fits = P["geoms"], P["slices"], P["centres_w"], P["fits"]
+        orphan = P["orphan_vox"]
+        extra = P["info"]
+    else:
+        labels, nuc_labels, geoms, slices, centres_w, fits, orphan = _pack_legacy(
+            tape=tape, S=S, TG=TG, shape=shape, spacing=spacing, L=L, l_min=l_min)
+
+    present = sorted(set(np.unique(labels).tolist()) - {0})
+    neigh_all = S["neigh_all"]
+    neigh = {n: neigh_all[n] for n in present}
+    pset = set(present)
+    neigh = {n: [j for j in v if j in pset] for n, v in neigh.items()}
+    psi, field = S["psi"], S["field"]
+
+    info = dict(labels_present=present, cand_idx={n: int(keep[n - 1]) for n in present},
+        geoms=geoms, slices=slices, centres_w=centres_w, fits=fits,
+        centres_vox={n: S["cvox_all"][n - 1] for n in present},
+        neighbours=neigh, support=sup, orphan_vox=orphan,
+        packing=float((labels > 0).sum() / max(sup.sum(), 1)),
+        # the field, the potential behind it, and the ledger's realised fractions, so a caller
+        # can plot or report them. info["support"] already excludes every lumen, and that is what
+        # artifacts consume, so debris and detachment avoid the lumina with no artifact-side
+        # change at all. psi is None on the structure-free path.
+        field=field, psi=psi, psi_bar=(psi.mean(0) if psi is not None else None),
+        thr=S["thr"], report=S["report"], arch=ARCH)
+    info.update(extra)
+
+    # typed before the geometry pass; filtered to the survivors here so the returned dict
+    # still means "the type of every cell in the label image", exactly as it always did
+    types = {n: S["types_all"][n] for n in present}
+    return labels, nuc_labels, types, info
+
+
+def seed_scene(tape, ARCH, TG, shape, base_geom, spacing, CellTypes, Fractions, um_per_vox,
+               L=4, l_min=2, rule=None, compositions=None):
+    """What both packing engines share: the architecture, the seeds through the slab after the
+    hard-core thinning, every survivor's type, and `geom_of(n)` -- survivor n's own geometry
+    (type shape + frozen size and orientation draws, turned toward the local director).
+
+    Survivor n (1-based) is tape candidate keep[n - 1]; xyz are plane-index coordinates (x, y, z)
+    with z stretched over the slab, pts_w the same in lateral voxels.
     """
     import tissue_structures as ts
 
@@ -893,15 +987,11 @@ def build_tissue_V2(tape, ARCH, TG, shape, base_geom, spacing, Panel, CellTypes,
         def s_align(fn):
             return float(np.clip(1.0 - float(fn["m"] @ av), 0.0, 1.0))
 
-    grid = centred_grid_3d(shape, spacing)
-    best = np.full(shape, np.inf, np.float32)
-    labels = np.zeros(shape, np.int32)
-    nuc_labels = np.zeros(shape, np.int32)
-    geoms, slices, centres_w, fits = {}, {}, {}, {}
     g_align = float(ARCH.ALIGN.v) if ARCH is not None else 0.0
 
-    for n, i in enumerate(keep, start=1):
+    def geom_of(n):
         # a type owns its biology; base_geom is the fallback for a type that carries none
+        i = keep[n - 1]
         ct = CellTypes[types_all[n]]
         tgeom = ct.Geometry if getattr(ct, "Geometry", None) is not None else base_geom
         if tgeom is None:
@@ -909,11 +999,30 @@ def build_tissue_V2(tape, ARCH, TG, shape, base_geom, spacing, Panel, CellTypes,
                 f"cell type {types_all[n]!r} has no Geometry and no base_geom was given. "
                 f"A type owns its own shape now -- give it one, or pass base_geom as a fallback.")
         fn = feat[n] if feat is not None else None
-        g = cell_geometry(tgeom, tape, i, TG,
-                          n_dir=(fn["n"] if fn is not None else None),
-                          S=(fn["S"] if fn is not None else 0.0),
-                          align=g_align * float(tgeom.ALIGN.v)
-                          * (s_align(fn) if s_align is not None else 1.0))
+        return cell_geometry(tgeom, tape, i, TG,
+                             n_dir=(fn["n"] if fn is not None else None),
+                             S=(fn["S"] if fn is not None else 0.0),
+                             align=g_align * float(tgeom.ALIGN.v)
+                             * (s_align(fn) if s_align is not None else 1.0))
+
+    return dict(sup=sup, field=field, report=report, psi=psi, thr=thr, xyz=xyz, pts_w=pts_w,
+                keep=keep, cvox_all=cvox_all, neigh_all=neigh_all, feat=feat,
+                types_all=types_all, geom_of=geom_of)
+
+
+def _pack_legacy(tape, S, TG, shape, spacing, L=4, l_min=2):
+    """The legacy packing: every survivor stamped as its free star shape, each voxel to the
+    smallest normalised distance up to GROW, inside the support; then each cell keeps only its
+    largest piece. Returns (labels, nuc_labels, geoms, slices, centres_w, fits, orphan_vox)."""
+    keep, xyz, sup = S["keep"], S["xyz"], S["sup"]
+    grid = centred_grid_3d(shape, spacing)
+    best = np.full(shape, np.inf, np.float32)
+    labels = np.zeros(shape, np.int32)
+    nuc_labels = np.zeros(shape, np.int32)
+    geoms, slices, centres_w, fits = {}, {}, {}, {}
+
+    for n, i in enumerate(keep, start=1):
+        g = S["geom_of"](n)
         sl = patch_grid(xyz[i],
                          reach_px(R=g.RADIUS.v, rough=g.ROUGH.v, elong=g.ELONG.v, grow=TG.GROW.v),
                          shape, spacing=spacing)
@@ -946,31 +1055,29 @@ def build_tissue_V2(tape, ARCH, TG, shape, base_geom, spacing, Panel, CellTypes,
             nuc_labels[slc][drop] = 0
             orphan += int(drop.sum())
 
-    present = sorted(set(np.unique(labels).tolist()) - {0})
-    neigh = {n: neigh_all[n] for n in present}
-    pset = set(present)
-    neigh = {n: [j for j in v if j in pset] for n, v in neigh.items()}
+    return labels, nuc_labels, geoms, slices, centres_w, fits, orphan
 
-    info = dict(labels_present=present, cand_idx={n: int(keep[n - 1]) for n in present},
-        geoms=geoms, slices=slices, centres_w=centres_w, fits=fits,
-        centres_vox={n: cvox_all[n - 1] for n in present},
-        neighbours=neigh, support=sup, orphan_vox=orphan,
-        packing=float((labels > 0).sum() / max(sup.sum(), 1)),
-        # the field, the potential behind it, and the ledger's realised fractions, so a caller
-        # can plot or report them. info["support"] already excludes every lumen, and that is what
-        # artifacts consume, so debris and detachment avoid the lumina with no artifact-side
-        # change at all. psi is None on the structure-free path.
-        field=field, psi=psi, psi_bar=(psi.mean(0) if psi is not None else None),
-        thr=thr, report=report, arch=ARCH)
 
-    # typed before the geometry pass; filtered to the survivors here so the returned dict
-    # still means "the type of every cell in the label image", exactly as it always did
-    types = {n: types_all[n] for n in present}
+def render_agents(tape, labels, types, info, shape, spacing, Panel, CellTypes, um_per_vox,
+                  L=4, l_min=2, pool_bank=None, background=None):
+    """The appearance pass: every cell's marker volumes, rendered on its realised territory.
 
-    # --- appearance. The cell IS its realised territory: tau runs from the nuclear envelope to the
-    # territory boundary (territory_tau), and brightness is normalised against an ideal whole cell
-    # (render.loc_norm), never against the piece of it that happens to lie in the block.
-    edge_dist = territory_edge_distance(labels, spacing)
+    The cell IS its realised territory: tau runs from the nuclear envelope to the territory
+    boundary (territory_tau), and brightness is normalised against an ideal whole cell
+    (render.loc_norm), never against the piece of it that happens to lie in the block. Each cell
+    is stamped once and every agent -- panel markers, then the hidden background markers -- is
+    rendered on that one stamp, in a fixed order that the texture-pool offsets depend on.
+
+    Returns (out, tau_img): {marker: float32 volume} and the tau volume (0 outside cells). Adds
+    info["bg_vols"] (one volume per background marker) and info["edge_dist"] (distance to the
+    nearest realised territory boundary, lateral voxels) for the image and label stages.
+    """
+    grid = centred_grid_3d(shape, spacing)
+    # the partition engine wraps the tile laterally: a cell crossing the edge is one territory
+    # split over both sides, so it is stamped on its UNWRAPPED box (info["boxes_uw"]) and gathered
+    # and scattered modulo the tile
+    periodic = bool(info.get("periodic_xy", False))
+    edge_dist = territory_edge_distance(labels, spacing, periodic=periodic)
     tau_img = np.zeros(shape, np.float32)
     names = list(Panel.Markers)
     out = {m: np.zeros(shape, np.float32) for m in names}
@@ -982,15 +1089,28 @@ def build_tissue_V2(tape, ARCH, TG, shape, base_geom, spacing, Panel, CellTypes,
     for n in info["labels_present"]:
         ctype = CellTypes[types[n]]
         g = info["geoms"][n]
-        # the territory's own bounding box, not the reach box: at GROW 3 the reach box is up to
-        # 27x the territory, and every texture below is an FFT over the patch
-        sl = boxes[n - 1]
-        win = labels[sl] == n
-        if not win.any():
-            continue
         i_c = info["cand_idx"][n]
-        f = dict(stamp_cell(tape, i_c, g, grid, sl, info["centres_w"][n],
-                            grow=1.0, L=L, l_min=l_min, fit=info["fits"][n]))
+        if periodic:
+            box = info["boxes_uw"].get(n)
+            if box is None:
+                continue
+            zr, yr, xr = (np.arange(s.start, s.stop) for s in box)
+            sl = np.ix_(zr % shape[0], yr % shape[1], xr % shape[2])
+            win = labels[sl] == n
+            if not win.any():
+                continue
+            f = dict(stamp_cell(tape, i_c, g, _world_patch(zr, yr, xr, shape, spacing),
+                                (slice(None),) * 3, info["centres_w"][n],
+                                grow=1.0, L=L, l_min=l_min, fit=info["fits"][n]))
+        else:
+            # the territory's own bounding box, not the reach box: at GROW 3 the reach box is up
+            # to 27x the territory, and every texture below is an FFT over the patch
+            sl = boxes[n - 1]
+            win = labels[sl] == n
+            if not win.any():
+                continue
+            f = dict(stamp_cell(tape, i_c, g, grid, sl, info["centres_w"][n],
+                                grow=1.0, L=L, l_min=l_min, fit=info["fits"][n]))
         f["tau"] = territory_tau(f, edge_dist[sl])
         f["cell"] = win
         tau_img[sl] = np.where(win, f["tau"], tau_img[sl])
@@ -1030,7 +1150,17 @@ def build_tissue_V2(tape, ARCH, TG, shape, base_geom, spacing, Panel, CellTypes,
 
     info["bg_vols"] = bg_vols
     info["edge_dist"] = edge_dist
-    return out, labels, nuc_labels, tau_img, types, info
+    return out, tau_img
+
+
+def _world_patch(zr, yr, xr, shape, spacing):
+    """World coordinates (x, y, z), as centred_grid_3d lays them, at UNWRAPPED block indices (may
+    be negative or past the edge): the minimum-image frame of a cell crossing a periodic edge."""
+    nz, ny, nx = shape
+    sz, sy, sx = spacing
+    Z, Y, X = np.meshgrid((zr - (nz - 1) / 2.0) * sz, (yr - (ny - 1) / 2.0) * sy,
+                          (xr - (nx - 1) / 2.0) * sx, indexing="ij")
+    return np.stack([X, Y, Z], -1).astype(np.float32)
 
 
 def artifact_priority(cell2d, art2d):

@@ -44,10 +44,12 @@ def _gen_worker_init():
 
 
 def _gen_one(args):
-    i, seed, progress, outdir, with_artifacts, p_artifacts, strata, field = args
+    i, seed, progress, outdir, with_artifacts, p_artifacts, strata, field, engine = args
     import config as cfg
     # the rendered field (160 = a tile; 512 = a 166 um region): set in the worker, before the render
     cfg.set_field(field)
+    # the geometry engine likewise: a module global does not survive into a spawned worker on its own
+    cfg.set_engine(engine)
     import flexible_bundle as fb
     cur = cfg.curriculum_at(progress)
     # artifacts per SAMPLE (fibres, aggregates, detachment, cycle shift): a real slide has them in
@@ -82,7 +84,7 @@ def cmd_gen(a):
     if strata is not None and len(strata) != 5:
         raise ValueError(f"--strata needs five shares (empty, 1-10, 11-50, 51-100, >100 visible "
                          f"cells), got {len(strata)}: {a.strata!r}. Example: 0.08,0.17,0.35,0.2,0.2")
-    jobs = [(i, a.seed, a.progress, a.out, a.with_artifacts, a.p_artifacts, strata, a.field)
+    jobs = [(i, a.seed, a.progress, a.out, a.with_artifacts, a.p_artifacts, strata, a.field, a.engine)
             for i in range(a.n)]
     t0 = time.time()
     done = 0
@@ -679,6 +681,10 @@ def main():
     g.add_argument("--field", type=int, default=160,
                    help="rendered field edge in px (config.set_field): 160 = the training tile, "
                         "512 = a 166 um region; the strata stay per 160 px of field")
+    g.add_argument("--engine", default="legacy", choices=("legacy", "partition"),
+                   help="geometry engine (config.set_engine): legacy = the GROW tessellation, "
+                        "bit-identical to every run up to run16; partition = the v4 volume-exact "
+                        "partition (Phase 2 drop-in: legacy seeds and shapes, RADIUS volumes)")
     g.set_defaults(func=cmd_gen)
 
     t = sub.add_parser("train", help="train ModelV3 (synmodel)")

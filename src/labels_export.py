@@ -38,14 +38,23 @@ CELL_DTYPE = np.dtype([
 ])
 
 
-def _collapse(vol3d, opt, shift, n_ext, mask_pct):
+def _collapse(vol3d, opt, shift, n_ext, mask_pct, periodic=False):
     """Section a 3D label volume and collapse it to 2D through the optics, matching exactly how the
     cell mask is produced in render_frame (same kryostat + detachment lift)."""
     sub, sub_z = kryostat(vol3d, opt)
     if shift is not None:
         sub, sub_z = lift_slab(sub, shift, n_ext), extend_z(sub_z, n_ext, opt.um_per_pz)
-    out, _ = mask_collapse(sub, sub_z, opt, mask_pct=mask_pct)
+    out, _ = mask_collapse(sub, sub_z, opt, mask_pct=mask_pct, periodic=periodic)
     return out
+
+
+def _centre(idx, n, periodic):
+    """Mean pixel index; on a periodic tile the circular mean, so a cell split over both edges
+    is centred on the edge it straddles rather than mid-tile."""
+    if not periodic:
+        return float(idx.mean())
+    a = 2.0 * np.pi * idx / n
+    return float((np.arctan2(np.sin(a).mean(), np.cos(a).mean()) / (2.0 * np.pi) * n) % n)
 
 
 def _context_of_index(struct_idx, arch, context_kinds):
@@ -58,7 +67,7 @@ def _context_of_index(struct_idx, arch, context_kinds):
 
 def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt,
                        shift=None, n_ext=0, context_kinds=None,
-                       min_area_px=None, min_visible_cells=None):
+                       min_area_px=None, min_visible_cells=None, periodic=False):
     """Collapse the generator's 3D truth to the 2D label set. `cell2d` is the already-collapsed
     instance map from render_frame (reused so `inst` matches the GeoJSON exactly). `type_names` is
     the sample's canonical type order (list(CellTypes)); `types` maps instance id -> type name."""
@@ -101,7 +110,8 @@ def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt
             ctx = _context_of_index(si, arch, context_kinds)
         ys, xs = np.nonzero(m)
         rows.append((n, tidx, ctx, vis, area,
-                     float(ys.mean()) if area else 0.0, float(xs.mean()) if area else 0.0,
+                     _centre(ys, H, periodic) if area else 0.0,
+                     _centre(xs, W, periodic) if area else 0.0,
                      float(g.RADIUS.v) if g is not None else 0.0,
                      float(g.ELONG.v) if g is not None else 0.0,
                      float(g.POLAR_DEG.v) if g is not None else 0.0,
@@ -133,7 +143,7 @@ def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt
     # require nuc2d == inst; that also guarantees nuc is a subset of the visible-cell footprint.
     nuc = np.zeros((H, W), np.uint8)
     if nuc_labels3d is not None and nuc_labels3d.any():
-        nuc2d = _collapse(nuc_labels3d, opt, shift, n_ext, mask_pct=0.95)
+        nuc2d = _collapse(nuc_labels3d, opt, shift, n_ext, mask_pct=0.95, periodic=periodic)
         vis_ids = np.array([n for n in ids if visible_of[n]], dtype=nuc2d.dtype)
         if vis_ids.size:
             nuc[(nuc2d > 0) & (nuc2d == inst.astype(nuc2d.dtype)) & np.isin(nuc2d, vis_ids)] = 1

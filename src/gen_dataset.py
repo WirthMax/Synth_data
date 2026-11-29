@@ -200,7 +200,12 @@ def generate_world(struct, rng, n_markers=3, n_types=2, expr_frac=0.6, struct_se
     return world
     
     
-def render_frame(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
+MODALITIES = ("if", "he", "both")
+PAIRINGS = ("same", "serial")
+
+
+def render_frame(world, seed, pool_bank=POOL_BANK, with_artifacts=False, modality="if",
+                 pair="same"):
     """theta (already written into `world`) + a tape seed -> (image, training mask, geojson).
 
     The image has one channel per PANEL marker, whatever the cell types do -- a marker that no
@@ -213,7 +218,31 @@ def render_frame(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
     The mask/geojson side always runs (that's the point of generating this dataset for Cellpose
     training), but with_artifacts=False leaves art2d/detach_gate at zero, which is a no-op for
     artifact_priority/build_training_mask -- one code path either way.
+
+    Three stages since v4 (2026-11-27): `frame_scene` (the 3D scene, its agents, the cut section
+    and the section-level artifacts -- everything a second modality would share), then the image
+    (`image_fluorescence`; H&E arrives in Phase 9), then `frame_labels_2d`. The stages draw from
+    the tape in exactly the old order, so the default (modality "if", pair "same") is
+    bit-identical to before.
     """
+    if modality not in MODALITIES or pair not in PAIRINGS:
+        raise ValueError(f"modality must be one of {MODALITIES} and pair one of {PAIRINGS}; "
+                         f"got modality={modality!r}, pair={pair!r}")
+    if modality != "if" or pair != "same":
+        raise NotImplementedError(
+            f"modality={modality!r}, pair={pair!r} is not built yet: brightfield H&E is v4 Phase 9 "
+            f"and serial sections Phase 6. render_frame(..., modality='if', pair='same') works.")
+    sc = frame_scene(world, seed, pool_bank=pool_bank, with_artifacts=with_artifacts)
+    img, cyc = image_fluorescence(sc, world, with_artifacts=with_artifacts)
+    mask, geojson, frame_labels = frame_labels_2d(sc, world, with_artifacts=with_artifacts)
+    return img, mask, geojson, cyc, frame_labels
+
+
+def frame_scene(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
+    """The modality-independent part of a frame: tape, 3D scene and agent volumes, the cut
+    section (lifted if the tile is detached) and the artifact geometry. Returns a dict the image
+    and label stages read; the tape inside it has drawn everything up to (not including) the
+    sensor."""
     panel, types, tg, det, arch = (world["PANEL"], world["TYPES"], world["TG"], world["DET"],
                                    world["ARCH"])
     # the objective and the focal plane are per-tile nuisance under the wide prior (world["OPT"]);
@@ -265,6 +294,20 @@ def render_frame(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
         detach_gate = detach["gate"]
         sub, sub_z = lift_slab(sub, shift, n_ext), extend_z(sub_z, n_ext, opt.um_per_pz)
 
+    return dict(tape=tape, opt=opt, shape=shape, panel=panel, det=det, bg=bg, vols=vols,
+                labels=labels, nuc_labels3d=nuc_labels3d, types_by_id=types_by_id, info=info,
+                sub=sub, sub_z=sub_z, shift=shift, n_ext=n_ext, art_labels=art_labels,
+                detach_gate=detach_gate)
+
+
+def image_fluorescence(sc, world, with_artifacts=False):
+    """The fluorescence image of a frame_scene: every marker through the section and its dye's
+    PSF, the shared tissue background and matrix, then the camera with MACSIMA blank subtraction
+    (and the cycle shift when the tile has artifacts). Returns (uint16 image [H, W, M], cyc)."""
+    tape, opt, shape, panel, det, bg = (sc["tape"], sc["opt"], sc["shape"], sc["panel"],
+                                        sc["det"], sc["bg"])
+    vols, labels, info, shift, n_ext = (sc["vols"], sc["labels"], sc["info"], sc["shift"],
+                                        sc["n_ext"])
     subs = {k: kryostat(vols[k], opt) for k in panel.names}
     if with_artifacts:
         psf = np.stack([lift_project(v, z, shift, n_ext, opt, panel.Markers[k].fluorophore)
@@ -327,8 +370,20 @@ def render_frame(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
         cyc = dict(channel_offsets=np.zeros((n_ch, 2), np.float32),
                    cycle_of=np.zeros(n_ch, np.int32), edge_mode=np.int32(0))
     img = np.clip(adu, 0, 65535).astype(np.uint16)
+    return img, cyc
 
-    cell2d, _ = mask_collapse(sub, sub_z, opt, mask_pct=0.95)
+
+def frame_labels_2d(sc, world, with_artifacts=False):
+    """The exact 2D truth of a frame_scene, through the section's reference optics: cell and
+    artifact masks, the training mask, geojson and the label maps. Draws nothing from the tape.
+    Returns (training mask, geojson string, frame_labels)."""
+    opt, sub, sub_z, shift, n_ext = sc["opt"], sc["sub"], sc["sub_z"], sc["shift"], sc["n_ext"]
+    art_labels, detach_gate = sc["art_labels"], sc["detach_gate"]
+    nuc_labels3d, info, types_by_id = sc["nuc_labels3d"], sc["info"], sc["types_by_id"]
+    types = world["TYPES"]
+    # the partition engine's tile wraps: a cell crossing an edge is one instance in two pieces
+    periodic = bool(info.get("periodic_xy", False))
+    cell2d, _ = mask_collapse(sub, sub_z, opt, mask_pct=0.95, periodic=periodic)
     if with_artifacts:
         sub_art, z_art = kryostat(art_labels, opt)
         sub_art, z_art = lift_slab(sub_art, shift, n_ext), extend_z(z_art, n_ext, opt.um_per_pz)
@@ -343,8 +398,8 @@ def render_frame(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
     # exact 2D labels (Phase 2): inst/nuc/type_map/context_map + cells table, same optics as cell2d
     frame_labels = build_frame_labels(
         cell2d=cell2d, nuc_labels3d=nuc_labels3d, field=info.get("field"), types=types_by_id,
-        info=info, type_names=list(types), opt=opt, shift=shift, n_ext=n_ext)
-    return img, mask.astype(np.int32), geojson, cyc, frame_labels
+        info=info, type_names=list(types), opt=opt, shift=shift, n_ext=n_ext, periodic=periodic)
+    return mask.astype(np.int32), geojson, frame_labels
 
 
 def draw_one(i, max_retries=5):
