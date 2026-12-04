@@ -24,9 +24,11 @@ import hashlib
 
 import numpy as np
 
-# Side-stream ids, np.random.default_rng([seed, K]). 7001-7003 are taken by the legacy tape
-# (tape.py: drawTissueBg, drawExpr, drawMatrix). The order below is the v4 brief's; never renumber
-# one -- a stored seed would then mean a different scene.
+# Side-stream ids, np.random.default_rng([seed, K]). 7001-7002 are taken by the legacy tape
+# (tape.py: drawTissueBg, drawExpr); 7003 was its drawMatrix, retired 2026-12-01 with the
+# block-wide matrix textures (the extracellular matrix now draws on "materials") -- never reuse it.
+# The order below is the v4 brief's; never renumber one -- a stored seed would then mean a
+# different scene.
 SIDE_STREAMS = dict(
     materials=7004,       # block-level material textures, collagen white noise
     rbc=7005,             # red-cell candidates in large lumens

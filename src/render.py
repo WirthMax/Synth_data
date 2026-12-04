@@ -214,35 +214,6 @@ def render_marker(
     denom = out.sum() / max(int(mask.sum()), 1)
     return (marker.amp.v * out / (denom + 1e-12)).astype(np.float32)
 
-def matrix_volumes(tape, matrix, labels, support, edge_dist, spacing, um_per_vox):
-    """The extracellular matrix of one tile, one volume per pattern in `matrix`
-    (flexible_types.sample_background). A pattern is a texture -- fibrous, punctate, reticular --
-    laid over everything inside the tissue support that no cell claimed (the interstitium), plus,
-    if its `peri` is above 0, a band that decays over `peri_um` inward from every cell boundary:
-    the basement membrane and the capillary bed that outline muscle cells in a real section. Its
-    grain runs along the pattern's own in-plane `azim`. Each texture is normalised to mean 1 over
-    the block, so a channel's matrix level is its mean brightness in open matrix.
-
-    The textures come from tape.matrix_noise / matrix_gate (Tape.drawMatrix): frozen, like
-    everything else; the parameters only shape and gate them."""
-    shape = labels.shape
-    gap = (support & (labels == 0)).astype(np.float32)
-    cells = labels > 0
-    out = []
-    for j, mt in enumerate(matrix):
-        f2, fpar2, fperp2 = _freq(shape, spacing, 90.0, float(mt["azim"]))
-        n_f = tape["matrix_noise"].shape[0]
-        ctx = NoiseCtx(noise=tape["matrix_noise"][j % n_f], gate=tape["matrix_gate"][j % n_f],
-                       f2=f2, fpar2=fpar2, fperp2=fperp2, um_per_vox=um_per_vox)
-        tex = np.asarray(mt["comp"].field_fct(ctx), np.float32)
-        tex = tex / (float(tex.mean()) + 1e-12)
-        occ = gap
-        if mt["peri"] > 0.0:
-            w = max(float(mt["peri_um"]) / float(um_per_vox), 1e-3)
-            occ = occ + np.float32(mt["peri"]) * np.exp(-edge_dist / w) * cells
-        out.append((tex * occ).astype(np.float32))
-    return out
-
 
 def render_image(tape, panel, cell, spacing, geom, um_per_vox=1.0, edge_softness=0.0,
                  expression=None, pool_offset=0, pool_bank=None, shift_seed=None):

@@ -18,6 +18,7 @@ cfg.VIS["min_visible_cells"] visible cells. Pixels of invisible cells and of non
 the ignore label, so the loss is never charged where there is too little evidence.
 """
 import numpy as np
+from scipy import ndimage as ndi
 
 from optics import kryostat, mask_collapse
 from artifacts import lift_slab, extend_z
@@ -48,13 +49,34 @@ def _collapse(vol3d, opt, shift, n_ext, mask_pct, periodic=False):
     return out
 
 
-def _centre(idx, n, periodic):
-    """Mean pixel index; on a periodic tile the circular mean, so a cell split over both edges
-    is centred on the edge it straddles rather than mid-tile."""
-    if not periodic:
-        return float(idx.mean())
-    a = 2.0 * np.pi * idx / n
-    return float((np.arctan2(np.sin(a).mean(), np.cos(a).mean()) / (2.0 * np.pi) * n) % n)
+def split_pieces(inst):
+    """Every connected piece of an instance becomes its own instance, the largest keeping the
+    cell's id and the rest numbered on after the largest id. Returns (inst, parent) with parent
+    {new id: cell id}.
+
+    WHAT A REAL TILE SHOWS (Max, 2026-11-29): a cell crossing the tile edge appears in a real crop
+    as separate profiles, never as one object with halves on opposite edges -- a crop-based model
+    cannot learn to join those, so the 2D truth must not either. On a tile that IS the period
+    (P = tile) this splits the halves the periodic collapse joined (4.9% of 512 px region
+    instances, 14.1% of 160 px tile instances in the 2026-11-29 smoke test); on a tile cropped out
+    of a larger period it splits a cell the crop window cuts twice."""
+    inst = np.asarray(inst)
+    out = inst.astype(np.uint32, copy=True)
+    parent = {}
+    nxt = int(out.max()) + 1
+    for n, slc in enumerate(ndi.find_objects(out.astype(np.int64)), start=1):
+        if slc is None:
+            continue
+        m = out[slc] == n
+        cc, k = ndi.label(m)
+        if k <= 1:
+            continue
+        sizes = np.bincount(cc.ravel())[1:]
+        for piece in np.argsort(-sizes, kind="stable")[1:] + 1:
+            out[slc][cc == piece] = nxt
+            parent[nxt] = n
+            nxt += 1
+    return out, parent
 
 
 def _context_of_index(struct_idx, arch, context_kinds):
@@ -67,14 +89,21 @@ def _context_of_index(struct_idx, arch, context_kinds):
 
 def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt,
                        shift=None, n_ext=0, context_kinds=None,
-                       min_area_px=None, min_visible_cells=None, periodic=False):
+                       min_area_px=None, min_visible_cells=None, periodic=False, crop=None,
+                       id_parent=None):
     """Collapse the generator's 3D truth to the 2D label set. `cell2d` is the already-collapsed
-    instance map from render_frame (reused so `inst` matches the GeoJSON exactly). `type_names` is
-    the sample's canonical type order (list(CellTypes)); `types` maps instance id -> type name."""
+    instance map from render_frame (reused so `inst` matches the GeoJSON exactly), already CROPPED
+    to the tile and SPLIT into pieces (split_pieces); `crop` is the (y, x) slice pair that cut the
+    tile out of the period block, and `id_parent` maps a piece's id to its cell's id, so a piece
+    inherits its cell's type, shape and context. The 3D volumes (nuclei, contexts) are collapsed on
+    the whole period (`periodic` joins across its wrap) and cropped the same way. `type_names` is
+    the sample's canonical type order (list(CellTypes)); `types` maps cell id -> type name."""
     context_kinds = cfg.CONTEXT_KINDS if context_kinds is None else context_kinds
     min_area_px = cfg.VIS["min_area_px"] if min_area_px is None else min_area_px
     min_visible_cells = cfg.VIS["min_visible_cells"] if min_visible_cells is None else min_visible_cells
     arch = info.get("arch")
+    crop = (slice(None), slice(None)) if crop is None else tuple(crop)
+    id_parent = {} if id_parent is None else id_parent
 
     inst = np.ascontiguousarray(cell2d).astype(np.uint32)
     H, W = inst.shape
@@ -82,27 +111,32 @@ def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt
 
     # --- per-cell geometry / visibility, from the exact scene state ---
     ids = [int(n) for n in np.unique(inst) if n != 0]
-    geoms, centres_vox = info["geoms"], info["centres_vox"]
+    r_short_vox, centres_vox = info["r_short_vox"], info["centres_vox"]
+    # the record's geometry columns (equivalent radius, elongation, axis angles): display only
+    geoms = info.get("geoms", {})
     labels3d = field["labels"] if (field is not None) else None
 
     rows, visible_of, typeidx_of = [], {}, {}
     visible_count = {}
     min_frac = float(cfg.VIS.get("min_frac", 0.0))
+    cell_context = info.get("cell_context")
     for n in ids:
         m = inst == n
         area = int(m.sum())
-        tname = types.get(n)
+        c = id_parent.get(n, n)          # the cell this piece belongs to
+        tname = types.get(c)
         tidx = type_index.get(tname, 0)
-        g = geoms.get(n)
-        # a sliver of a big cell is not a visible cell: see config.VIS["min_frac"]
-        r_short = (float(g.RADIUS.v) * float(g.ELONG.v) ** (-1.0 / 3.0) if g is not None
-                   and float(g.ELONG.v) >= 1.0 else
-                   float(g.RADIUS.v) * float(g.ELONG.v) ** (2.0 / 3.0) if g is not None else 0.0)
+        g = geoms.get(c)
+        # a sliver of a big cell is not a visible cell: see config.VIS["min_frac"]. r_short is the
+        # cell's cross-section short semi-axis, lateral voxels (geometry.shape)
+        r_short = float(r_short_vox.get(c, 0.0))
         vis = area >= max(min_area_px, min_frac * np.pi * r_short ** 2)
         # context from the cell's own centre voxel in the structure-label volume
         ctx = 0
-        if labels3d is not None and n in centres_vox:
-            cx, cy, cz = centres_vox[n]
+        if cell_context is not None:
+            ctx = int(cell_context.get(c, 0))
+        elif labels3d is not None and c in centres_vox:
+            cx, cy, cz = centres_vox[c]
             nz, ny, nx = labels3d.shape
             si = int(labels3d[int(np.clip(cz, 0, nz - 1)),
                               int(np.clip(cy, 0, ny - 1)),
@@ -110,8 +144,8 @@ def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt
             ctx = _context_of_index(si, arch, context_kinds)
         ys, xs = np.nonzero(m)
         rows.append((n, tidx, ctx, vis, area,
-                     _centre(ys, H, periodic) if area else 0.0,
-                     _centre(xs, W, periodic) if area else 0.0,
+                     float(ys.mean()) if area else 0.0,
+                     float(xs.mean()) if area else 0.0,
                      float(g.RADIUS.v) if g is not None else 0.0,
                      float(g.ELONG.v) if g is not None else 0.0,
                      float(g.POLAR_DEG.v) if g is not None else 0.0,
@@ -130,7 +164,7 @@ def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt
     # --- type_map: bg 0, type 1..K_true for visible cells of present types, else ignore ---
     type_map = np.zeros((H, W), np.uint8)
     for n in ids:
-        tname = types.get(n)
+        tname = types.get(id_parent.get(n, n))
         if visible_of[n] and tname in present_type:
             type_map[inst == n] = typeidx_of[n]
         else:
@@ -143,17 +177,28 @@ def build_frame_labels(cell2d, nuc_labels3d, field, types, info, type_names, opt
     # require nuc2d == inst; that also guarantees nuc is a subset of the visible-cell footprint.
     nuc = np.zeros((H, W), np.uint8)
     if nuc_labels3d is not None and nuc_labels3d.any():
-        nuc2d = _collapse(nuc_labels3d, opt, shift, n_ext, mask_pct=0.95, periodic=periodic)
-        vis_ids = np.array([n for n in ids if visible_of[n]], dtype=nuc2d.dtype)
-        if vis_ids.size:
-            nuc[(nuc2d > 0) & (nuc2d == inst.astype(nuc2d.dtype)) & np.isin(nuc2d, vis_ids)] = 1
+        nuc2d = _collapse(nuc_labels3d, opt, shift, n_ext, mask_pct=0.95,
+                          periodic=periodic)[crop]
+        # a nucleus pixel belongs to whichever PIECE of its cell it lies in
+        cell_of = inst.astype(np.int64)
+        for piece, c in id_parent.items():
+            cell_of[inst == piece] = c
+        vis = np.zeros(int(inst.max()) + 1, bool)
+        vis[[n for n in ids if visible_of[n]]] = True
+        nuc[(nuc2d > 0) & (nuc2d == cell_of) & vis[inst]] = 1
 
     # --- context_map: structure kind per pixel ---
     context_map = np.zeros((H, W), np.uint8)
-    if labels3d is not None and (labels3d >= 0).any():
+    if info.get("context_vol") is not None:
+        # v4: the compartment kind of every block voxel, mapped to a context (config.KIND_TO_CONTEXT)
+        cv = np.asarray(info["context_vol"]).astype(np.int32)
+        if cv.any():
+            ctx2d = _collapse(cv, opt, shift, n_ext, mask_pct=0.90, periodic=periodic)[crop]
+            context_map[...] = np.asarray(ctx2d, np.uint8)
+    elif labels3d is not None and (labels3d >= 0).any():
         # shift so structure index 0 is not swallowed as background by mask_collapse (bg -1 -> 0)
         shifted = np.where(labels3d >= 0, labels3d.astype(np.int32) + 1, 0)
-        struct2d = _collapse(shifted, opt, shift, n_ext, mask_pct=0.90)
+        struct2d = _collapse(shifted, opt, shift, n_ext, mask_pct=0.90)[crop]
         for v in np.unique(struct2d):
             if v > 0:
                 context_map[struct2d == v] = _context_of_index(int(v) - 1, arch, context_kinds)

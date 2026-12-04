@@ -2,13 +2,13 @@ import argparse, copy, json, time, os, re
 import numpy as np
 
 from scene import build_tissue_V2, artifact_priority, build_training_mask
-from render import render_image, to_rgb, matrix_volumes
+from render import render_image, to_rgb
 from tape import Tape
 from plot import plot_surface_xyz_inline, plot_surface_xyz_html, plot_surface_rgb_html, ortho, ortho_rgb, tau_cmap, NormalizeData
 from optics import kryostat, psf_project, mask_collapse, detector, tissue_background
 from artifacts import build_artifacts, detachment_map, lift_slab, extend_z, lift_project
 from geojson_export import build_frame_geojson
-from labels_export import build_frame_labels
+from labels_export import build_frame_labels, split_pieces
 from parameter import (P, CellGeometry, MarkerPanel, PanelMarker, CellType, Detector,
                        BlobNoise, ClusterNoise, NetworkNoise, FibreNoise, SheetNoise,
                        Optics, TissueGeometry, Vasculature, Ordered, TissueArchitecture,
@@ -149,7 +149,7 @@ def build_cell_types(struct, rng, lo=0.3, hi=1.6, geom=None, name_fmt="T{:03d}")
         types[tname] = CellType(name=tname, Color="black",
                                 Geometry=copy.deepcopy(geom) if geom is not None
                                 else CellGeometry(RADIUS=8.0, ROUGH=0.15, ELONG=1.4,
-                                                  NUC_FRAC=0.40, RIM=0.0, NUC_OFFSET=0.8),
+                                                  NUC_FRAC=0.40, RIM=0.0, NUC_POS=0.8),
                                 Expression=expr)
     return types
 def generate_world(struct, rng, n_markers=3, n_types=2, expr_frac=0.6, struct_seed=0,
@@ -176,7 +176,7 @@ def generate_world(struct, rng, n_markers=3, n_types=2, expr_frac=0.6, struct_se
     detached tissue (no usable ground truth at all) are an intentional part of the dataset.
     """
     cell = CellGeometry(RADIUS=8.0, ROUGH=0.15, ELONG=1.4, NUC_FRAC=0.40, RIM=0.0,
-                        NUC_OFFSET=0.8)
+                        NUC_POS=0.8)
     panel = build_panel(struct, rng)
     types = build_cell_types(struct, rng, geom=cell)
     # Use dirichlet to sample simplex with equal likelihood of ever combination
@@ -253,8 +253,16 @@ def frame_scene(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
     n_pools = need if not pool_bank else min(int(pool_bank), need)
 
     # the field and its candidate pool are read at CALL time: cfg.set_field may have resized them
-    # after this module was imported (a 512 px region, run_v3.py gen --field)
-    n_cand, shape = cfg.N_CAND, cfg.TISSUE_VOL
+    # after this module was imported (a 512 px region, run_v3.py gen --field). The RENDER BLOCK is
+    # the lateral period (v4, Max 2026-11-29): P = max(tile, 2 x the largest cell diameter), so a
+    # cell never meets its own periodic image; everything up to the optics runs on the period and
+    # the tile is cropped out of its centre before the camera (image_fluorescence) and the labels.
+    n_cand, tile = cfg.N_CAND, cfg.TISSUE_VOL
+    from geometry import scene_v4
+    p_px = int(world.get("PERIOD_PX") or scene_v4.period_px_for(world, int(tile[1])))
+    shape = (tile[0], p_px, p_px)
+    crop = (slice((p_px - tile[1]) // 2, (p_px - tile[1]) // 2 + tile[1]),
+            slice((p_px - tile[2]) // 2, (p_px - tile[2]) // 2 + tile[2]))
     tape = Tape(seed=int(seed), size=SIZE, K=K)
     tape.draw(tile=TILE, n_cand=n_cand, Pool=n_pools)
 
@@ -273,7 +281,7 @@ def frame_scene(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
         tape=tape, ARCH=arch, TG=tg, shape=shape, base_geom=world["CELL"],
         spacing=SPACING, Panel=panel, CellTypes=types, Fractions=world["FRACTIONS"],
         um_per_vox=UM_PER_VOX, L=L, l_min=L_MIN, pool_bank=pool_bank,
-        compositions=world.get("COMPOSITIONS"), background=bg)
+        compositions=world.get("COMPOSITIONS"), background=bg, recipes=world.get("RECIPES"))
 
     sub, sub_z = kryostat(labels, opt)
 
@@ -294,10 +302,10 @@ def frame_scene(world, seed, pool_bank=POOL_BANK, with_artifacts=False):
         detach_gate = detach["gate"]
         sub, sub_z = lift_slab(sub, shift, n_ext), extend_z(sub_z, n_ext, opt.um_per_pz)
 
-    return dict(tape=tape, opt=opt, shape=shape, panel=panel, det=det, bg=bg, vols=vols,
-                labels=labels, nuc_labels3d=nuc_labels3d, types_by_id=types_by_id, info=info,
-                sub=sub, sub_z=sub_z, shift=shift, n_ext=n_ext, art_labels=art_labels,
-                detach_gate=detach_gate)
+    return dict(tape=tape, opt=opt, shape=shape, crop=crop, panel=panel, det=det, bg=bg,
+                vols=vols, labels=labels, nuc_labels3d=nuc_labels3d, types_by_id=types_by_id,
+                info=info, sub=sub, sub_z=sub_z, shift=shift, n_ext=n_ext,
+                art_labels=art_labels, detach_gate=detach_gate)
 
 
 def image_fluorescence(sc, world, with_artifacts=False):
@@ -315,7 +323,11 @@ def image_fluorescence(sc, world, with_artifacts=False):
     else:
         psf = np.stack([psf_project(v, z, opt, panel.Markers[k].fluorophore)
                         for k, (v, z) in subs.items()], -1)
-    tape.drawSensor(shape=(shape[1], shape[2], len(panel.names)))
+    crop = sc.get("crop") or (slice(None), slice(None))
+    ty = len(range(*crop[0].indices(shape[1])))
+    tx = len(range(*crop[1].indices(shape[2])))
+    # the camera sees the TILE: its noise, vignetting and cycle shifts are drawn at the tile shape
+    tape.drawSensor(shape=(ty, tx, len(panel.names)))
     # tissue background: every channel sees all tissue at its own tissue_bg level (0 = off, and the
     # whole block is skipped so a panel without it renders bit-identically to before)
     tbg = [float(panel.Markers[k].tissue_bg.v) for k in panel.names]
@@ -329,20 +341,21 @@ def image_fluorescence(sc, world, with_artifacts=False):
 
     if bg is not None:
         # the shared signal: hidden per-cell patterns mixed per channel at its tissue_bg level,
-        # plus the extracellular matrix at its own per-channel level -- see sample_background
+        # plus the extracellular matrix's materials (the scene built them, info["ecm"]) at each
+        # channel's own level on each -- see sample_background / sample_ecm
         bgp = [_project(v) for v in info["bg_vols"]]
-        tape.drawMatrix(shape=shape, n_field=max(len(bg["matrix"]), 1))
-        matp = [_project(v) for v in matrix_volumes(
-            tape=tape, matrix=bg["matrix"], labels=labels, support=info["support"],
-            edge_dist=info["edge_dist"], spacing=SPACING, um_per_vox=UM_PER_VOX)]
+        ecm, lv = info.get("ecm") or {}, bg.get("ecm_level") or {}
+        used = [m for m in ecm if any(float(lv.get(k, {}).get(m, 0.0)) > 0.0 for k in panel.names)]
+        matp = {m: _project(ecm[m]) for m in used}
         tape.drawTissueBg(shape=(shape[1], shape[2]))
         fl_of = [panel.Markers[k].fluorophore for k in panel.names]
         psf = psf + tissue_background(
             tissue2d=[sum(float(w) * bgp[j][fl] for j, w in enumerate(bg["mix"][k]))
                       for k, fl in zip(panel.names, fl_of)],
             levels=tbg, det=det, opt=opt, tape=tape)
-        psf = psf + np.stack([sum(float(lv) * matp[j][fl]
-                                  for j, lv in enumerate(bg["matrix_level"][k]))
+        zero = np.zeros(psf.shape[:2], np.float32)
+        psf = psf + np.stack([sum((float(lv.get(k, {}).get(m, 0.0)) * matp[m][fl] for m in used),
+                                  zero)
                               for k, fl in zip(panel.names, fl_of)], -1).astype(np.float32)
     elif any(l > 0 for l in tbg):
         by_fl = _project((labels > 0).astype(np.float32))
@@ -350,6 +363,8 @@ def image_fluorescence(sc, world, with_artifacts=False):
         psf = psf + tissue_background(
             tissue2d=[by_fl[panel.Markers[k].fluorophore] for k in panel.names], levels=tbg,
             det=det, opt=opt, tape=tape)
+    # everything above is the PERIOD's light; the camera images the tile at its centre
+    psf = np.ascontiguousarray(psf[crop[0], crop[1]])
     n_ch = len(panel.names)
     if with_artifacts:
         # cycle misregistration: group the channels into imaging cycles and shift each cycle on
@@ -381,13 +396,19 @@ def frame_labels_2d(sc, world, with_artifacts=False):
     art_labels, detach_gate = sc["art_labels"], sc["detach_gate"]
     nuc_labels3d, info, types_by_id = sc["nuc_labels3d"], sc["info"], sc["types_by_id"]
     types = world["TYPES"]
-    # the partition engine's tile wraps: a cell crossing an edge is one instance in two pieces
+    # collapsed on the whole period (its wrap joins a cell's halves), then the tile is cropped
+    # out of its centre and every piece of a cell left in the tile is its own instance
+    # (labels_export.split_pieces): what a real crop shows
     periodic = bool(info.get("periodic_xy", False))
-    cell2d, _ = mask_collapse(sub, sub_z, opt, mask_pct=0.95, periodic=periodic)
+    crop = sc.get("crop") or (slice(None), slice(None))
+    cell2d_p, _ = mask_collapse(sub, sub_z, opt, mask_pct=0.95, periodic=periodic)
+    cell2d, parent = split_pieces(cell2d_p[crop])
     if with_artifacts:
         sub_art, z_art = kryostat(art_labels, opt)
         sub_art, z_art = lift_slab(sub_art, shift, n_ext), extend_z(z_art, n_ext, opt.um_per_pz)
         art2d, _ = mask_collapse(sub_art, z_art, opt, mask_pct=0.90)
+        art2d = np.ascontiguousarray(art2d[crop])
+        detach_gate = np.ascontiguousarray(np.asarray(detach_gate)[crop])
     else:
         art2d = np.zeros_like(cell2d)
         detach_gate = np.zeros(cell2d.shape, np.float32)
@@ -398,7 +419,8 @@ def frame_labels_2d(sc, world, with_artifacts=False):
     # exact 2D labels (Phase 2): inst/nuc/type_map/context_map + cells table, same optics as cell2d
     frame_labels = build_frame_labels(
         cell2d=cell2d, nuc_labels3d=nuc_labels3d, field=info.get("field"), types=types_by_id,
-        info=info, type_names=list(types), opt=opt, shift=shift, n_ext=n_ext, periodic=periodic)
+        info=info, type_names=list(types), opt=opt, shift=shift, n_ext=n_ext, periodic=periodic,
+        crop=crop, id_parent=parent)
     return mask.astype(np.int32), geojson, frame_labels
 
 

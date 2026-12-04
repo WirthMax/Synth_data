@@ -36,6 +36,13 @@ converged cell anywhere inside its tolerance, a short POLISH follows: full-resid
 that must keep every cell converged and lower the L1 mismatch (solve_weights docstring).
 
 
+VOLUMES COUNTED IN VOXELS NEED GUARDS COUNTED IN VOXELS (2026-11-29, on 512 px legacy worlds whose
+cells are mostly a few to a few dozen solve voxels): a cell below `resolve_voxels` has no floor
+and does not decide convergence, a cell's last voxel is never protected, and a stall is first
+handled -- emptied cells revived, saturated cells optionally clipped -- before the solve gives up
+(solve_weights docstring). On the 17 solves that had failed in the smoke test this took 14 to an
+accepted solve, among them every first attempt, and changed nothing on the 2D/3D unit settings.
+
 Everything here is a pure function of (c0, nb, targets): the base costs c0[v, k] of the K candidate
 cells nb[v, k] at every voxel v are computed ONCE (seeds and shapes are fixed during a solve), and
 each Newton iteration is then a single argmin over K values per voxel. Building c0 is the caller's
@@ -48,6 +55,8 @@ Departures from the design-review reference code, both required by the 3D block:
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, cg
+
+from geometry import kernels
 
 
 def _periodic_axes(periodic, ndim):
@@ -63,7 +72,14 @@ def _periodic_axes(periodic, ndim):
 def assign(c0, nb, w, n, dv):
     """One ownership pass. owner[v] is the winning cell id, -1 for matrix (cost 0, weight 0).
     Returns (owner, volumes) with volumes in the units of dv. Works in c0's precision: a float32
-    c0 (the large 3D blocks) keeps the (V, K) temporaries at half the memory."""
+    c0 (the large 3D blocks) keeps the (V, K) temporaries at half the memory. The numba kernel
+    (geometry.kernels) gives the same owners without the temporaries, ~50x faster."""
+    if kernels.assign_owner is not None and c0.ndim == 2 and len(c0):
+        owner = kernels.assign_owner(np.ascontiguousarray(c0),
+                                     np.ascontiguousarray(nb, np.int32),
+                                     np.asarray(w).astype(c0.dtype))
+        vol = np.bincount(owner[owner >= 0], minlength=n).astype(np.float64) * dv
+        return owner, vol
     v = c0 - w[np.maximum(nb, 0)].astype(c0.dtype, copy=False)
     v = np.where(nb >= 0, v, np.inf)
     k = np.argmin(v, axis=1)
@@ -101,6 +117,28 @@ def hessian(c0, nb, w, owner, shape, spacing, n, periodic=True):
     d = len(shape)
     per = _periodic_axes(periodic, d)
     dv = float(np.prod(spacing))
+    if kernels.hessian_faces is not None and d in (2, 3):
+        sh3 = (1,) * (3 - d) + tuple(int(x) for x in shape)
+        pe3 = (False,) * (3 - d) + tuple(per)
+        Ik, Jk, Vk, kind, bounds = kernels.hessian_faces(
+            c0, np.ascontiguousarray(nb, np.int32), np.asarray(w, np.float64),
+            np.asarray(owner, np.int64), sh3, pe3, dv, int(n), d)
+        I, J, V = [], [], []
+        diag_extra = np.zeros(n)
+        for ax in range(3):
+            seg = slice(int(bounds[ax]), int(bounds[ax + 1]))
+            k = kind[seg]
+            cc, mx = k == 1, k == 2
+            I.append(Ik[seg][cc])
+            J.append(Jk[seg][cc])
+            V.append(Vk[seg][cc])
+            if mx.any():
+                diag_extra += np.bincount(Ik[seg][mx], weights=Vk[seg][mx], minlength=n)
+        I, J, V = np.concatenate(I), np.concatenate(J), np.concatenate(V)
+        off = sp.coo_matrix((-V, (I, J)), shape=(n, n)).tocsr()
+        off = off + off.T
+        diag = -np.asarray(off.sum(1)).ravel() + diag_extra
+        return off, diag
     idx = np.arange(owner.size).reshape(shape)
     I, J, V = [], [], []
     diag_extra = np.zeros(n)
@@ -145,8 +183,65 @@ def hessian(c0, nb, w, owner, shape, spacing, n, periodic=True):
     return off, diag
 
 
-def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3, max_steps=60,
-                  periodic=True, floor_voxels=2.0, guard="excess", deadband=True, polish=6):
+def _win_gap(c0, nb, w, cells, need=None):
+    """For each cell in the mask `cells`: how far its weight must rise, the others held, before it
+    wins `need[j]` more of the voxels it is a candidate on (1 when need is None): the need-th
+    smallest of (its margin - the winning margin, the matrix's 0 included) over its candidate
+    voxels it does not own. +inf for a cell with no such voxel; a cell with fewer than `need`
+    gets the gap to win all of them."""
+    n = len(w)
+    m = c0 - w[np.maximum(nb, 0)].astype(c0.dtype, copy=False)
+    m = np.where(nb >= 0, m, np.inf)
+    best = np.minimum(m.min(axis=1), 0.0)
+    rows, cols = np.nonzero(cells[np.maximum(nb, 0)] & (nb >= 0))
+    gap = np.full(n, np.inf)
+    g = np.asarray(m[rows, cols] - best[rows], np.float64)
+    who = nb[rows, cols]
+    if need is None:
+        np.minimum.at(gap, who, g)
+        return gap
+    # a voxel the cell already wins has gap <= 0 and is not one it still has to win
+    keep = g > 0
+    g, who = g[keep], who[keep]
+    order = np.lexsort((g, who))
+    g, who = g[order], who[order]
+    start = np.searchsorted(who, np.arange(n))
+    count = np.bincount(who, minlength=n)
+    for j in np.flatnonzero(cells & (count > 0)):
+        k = int(min(max(int(need[j]), 1), count[j])) - 1
+        gap[j] = g[start[j] + k]
+    return gap
+
+
+def _lose_gap(c0, nb, w, owner, cells, need):
+    """For each cell in the mask `cells`: how far its weight must FALL, the others held, before it
+    loses `need[j]` of the voxels it owns: the need-th smallest of (the best other margin there,
+    the matrix's 0 included, minus its own) over its voxels. +inf for a cell that owns none; a cell
+    owning fewer than `need` gets the gap to lose all of them."""
+    n = len(w)
+    gap = np.full(n, np.inf)
+    vox = np.flatnonzero((owner >= 0) & cells[np.maximum(owner, 0)])
+    if not len(vox):
+        return gap
+    m = c0[vox] - w[np.maximum(nb[vox], 0)].astype(c0.dtype, copy=False)
+    m = np.where(nb[vox] >= 0, m, np.inf).astype(np.float64)
+    own = nb[vox] == owner[vox, None]
+    mine = np.where(own, m, np.inf).min(axis=1)
+    other = np.minimum(np.where(own, np.inf, m).min(axis=1), 0.0)
+    g, who = other - mine, owner[vox]
+    order = np.lexsort((g, who))
+    g, who = g[order], who[order]
+    start = np.searchsorted(who, np.arange(n))
+    count = np.bincount(who, minlength=n)
+    for j in np.flatnonzero(cells & (count > 0)):
+        k = int(min(max(int(need[j]), 1), count[j])) - 1
+        gap[j] = g[start[j] + k]
+    return gap
+
+
+def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3, max_steps=100,
+                  periodic=True, floor_voxels=2.0, guard="excess", deadband=True, polish=6,
+                  resolve_voxels=8.0, revive=8, clip_saturated=False):
     """Damped, guarded Newton for the weights that give every cell its target volume.
 
     c0, nb: (V, K) base costs and candidate ids over EVERY voxel of the grid in raster order
@@ -159,10 +254,38 @@ def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3,
     Newton could not bring them back.
 
     Converges when every cell is within max(tol x target, floor_voxels voxels) of its target; stops
-    early when neither the Newton nor the preconditioned-gradient direction passes the guard (the
-    voxel-discretisation floor). Then polishes (below). Returns a dict: w, owner, vol, steps
-    (Newton iterations, polish included), polish_steps, converged, err (max relative error),
-    history (guard mismatch per accepted step).
+    early when neither the Newton nor the preconditioned-gradient direction passes the guard and
+    the stall handling below has nothing left to do (the voxel-discretisation floor). Then polishes
+    (below). Returns a dict: w, owner, vol, steps (Newton iterations, polish and stall handling
+    included), polish_steps, converged (every cell inside its tolerance), converged_resolved (every
+    RESOLVED cell inside it), target (the targets actually solved for -- clipped where
+    `clip_saturated` cut them), clipped (bool per cell), volume_clipped, unresolved (bool per
+    cell), revived (number of revive rounds), err (max relative error against the ORIGINAL
+    targets), history (guard mismatch per accepted step).
+
+    A CELL BELOW `resolve_voxels` VOXELS IS NOT RESOLVED BY THIS GRID, and the guards must not
+    pretend it is. Its volume is a staircase of whole voxels: at 512 px on the 1.3 um solve grid
+    the legacy worlds put the median cell at 12-60 voxels and the smallest below one (region 10 of
+    the 2026-11-29 smoke test: median 11.6, min 0.3), and a cell holding one voxel loses it to a
+    neighbour at ANY step length -- at tau = 1/512 one such cell still emptied, so every step was
+    refused and 11 of 17 failed solves stopped within 1-3 steps. So an unresolved cell has no
+    floor, its ceiling is V* + resolve_voxels voxels rather than 2 V*, and `converged_resolved`
+    leaves it out; it is still in the Newton step and the guard, and its fine-grid volume is the
+    two-scale step's job (brief Phase 6). The floor itself is the brief's, half the smallest
+    min(V0, V*), but taken only over resolved cells that start with at least 2 voxels, and a cell
+    holding a single voxel may lose it (the same staircase); `revive` brings such a cell back.
+    `revive`: on a stall, up to this many times, every cell that is empty and short of its target
+    has its weight raised just past the margin at which it wins its best candidate voxel
+    (`_win_gap`), every other short resolved cell to the weight at which it wins the voxels it
+    lacks (others held), and the solve goes on. An empty cell has no faces, so Newton only sees its free
+    slope, which moves it far too little to win anything back from a neighbour that took its seed;
+    measured on the 23 captured 512 px smoke-test solves, an emptied cell with a target of 9-45
+    voxels was what kept 7 of them from being accepted. 0 turns it off.
+    `clip_saturated`: on a stall, a cell that is short of its target although its weight is past
+    its farthest candidate's cost (it beats the matrix everywhere it may live, so it can only grow
+    into other cells) gets its target cut to the volume it holds, and the solve goes on. Off by
+    default: it changes the problem. The Phase 2 drop-in turns it on, because legacy seeds are
+    locally over-full (dropin docstring).
 
     `guard` is the sufficient-decrease measure a step must lower by (1 - tau/4):
       "excess" -- sum max(0, |V* - V| - tolerance): cells already inside their tolerance do not
@@ -185,7 +308,8 @@ def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3,
     if guard not in ("l1", "excess"):
         raise ValueError(f"guard must be 'excess' (default) or 'l1' (the design-review rule), "
                          f"got {guard!r}")
-    target = np.asarray(target, np.float64)
+    target0 = np.asarray(target, np.float64)
+    target = target0.copy()
     n = len(target)
     dv = float(np.prod(spacing))
     if w0 is None:
@@ -194,6 +318,8 @@ def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3,
         w = np.asarray(w0, np.float64).copy()
     tol_abs = np.maximum(tol * target, floor_voxels * dv)
     band = float(deadband) * tol_abs
+    unresolved = target < resolve_voxels * dv
+    clipped = np.zeros(n, bool)
     # A CELL PAST ITS FARTHEST CANDIDATE CAN SATURATE: once it owns every voxel it is a candidate
     # on, its volume stops answering to its weight, its faces all lie against voxels where it is
     # no candidate (an empty Hessian row), and the free-slope fallback moves it by ~10 when it
@@ -226,6 +352,20 @@ def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3,
         prec = LinearOperator((n, n), matvec=lambda x: x / diag)
         dw, _ = cg(off + sp.diags(diag), rhs, M=prec, maxiter=100)
         grad = rhs / diag
+        # NO STEP LARGER THAN THE BIGGEST CELL: a weight past a cell's farthest candidate cost buys
+        # nothing more from the matrix, and a group of saturated cells with only cell-cell faces
+        # is a null direction of H that CG follows without bound -- three endothelial cells in a
+        # 1.5 um wall reached w = 6.7e9 (their size: ~25), where the float32 margins c0 - w lose
+        # every digit and the solve stalled (v4 Phase 3, 2026-11-29). So every component is
+        # clipped to the largest cost range of any cell, max_j cmax_j. NOT each cell to its own
+        # cmax_j (the first fix): from an equal start the small cells must follow the big ones'
+        # rise, and per-cell clipping stalled test_partition_resolution's solve in 3 steps and
+        # took the PACK 1 unit setting from 25 to 40 steps (2026-11-30; with the global bound:
+        # converged, and 24).
+        fin = cmax[np.isfinite(cmax)]
+        lim = float(np.abs(fin).max()) if len(fin) else np.inf
+        dw = np.clip(dw, -lim, lim)
+        grad = np.clip(grad, -lim, lim)
         stuck = empty & (vol > target) & (w > cmax)
         if stuck.any():
             back = cmax - w - 1e-3 * (np.abs(cmax) + 1.0)
@@ -235,28 +375,33 @@ def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3,
 
     def line_search(w_prev, v_prev, dirs, accept):
         # never an unguarded step: halve tau until every cell is above its volume floor, none has
-        # grown past max(2 V*, its current volume), and `accept` holds
-        ceil = np.maximum(2.0 * target, v_prev)
+        # grown past max(2 V*, V* + resolve_voxels voxels, its current volume), and `accept`
+        # holds. A cell down to its last voxel has no floor for this step (see the docstring).
+        ceil = np.maximum(np.maximum(2.0 * target, target + resolve_voxels * dv), v_prev)
+        fl = np.where(v_prev <= dv, 0.0, floor)
         for direction in dirs:
             tau = 1.0
             for _ in range(10):
                 w_new = w_prev + tau * direction
                 o, v = assign(c0, nb, w_new, n, dv)
-                if np.all(v >= floor) and np.all(v <= ceil) and accept(v, tau):
+                if np.all(v >= fl) and np.all(v <= ceil) and accept(v, tau):
                     return w_new, o, v
                 tau *= 0.5
         return None
 
     owner, vol = assign(c0, nb, w, n, dv)
-    # the brief's floor, half the smallest min(V0, V*), taken over the cells that start with any
-    # volume: one cell that starts empty used to set it to 0 and switch it off for every cell.
-    # A cell that starts empty is held to >= 0 only. (A per-cell floor, 0.5 min(V0_j, V*_j), also
-    # works but is stricter: 32 steps instead of 25 at PACK 0.95.)
+    # the brief's floor, half the smallest min(V0, V*), taken over the resolved cells that start
+    # with at least 2 voxels: one cell that starts empty used to set it to 0 and switch it off for
+    # every cell, and one that starts with a single voxel set it to half a voxel, which no step can
+    # respect (docstring). Every other cell is held to >= 0 only. (A per-cell floor,
+    # 0.5 min(V0_j, V*_j), also works but is stricter: 32 steps instead of 25 at PACK 0.95.)
     m0 = np.minimum(vol, target)
-    floor = np.where(vol > 0, 0.5 * float(m0[vol > 0].min()) if (vol > 0).any() else 0.0, 0.0)
+    live = ~unresolved & (m0 >= 2.0 * dv)
+    floor = np.where(live, 0.5 * float(m0[live].min()) if live.any() else 0.0, 0.0)
     g0 = mismatch(vol)
     history = [g0]
     steps = 0
+    revived = 0
 
     while n and not done(vol) and steps < max_steps:
         steps += 1
@@ -265,7 +410,62 @@ def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3,
         res = line_search(w, vol, directions(w, owner, rhs, vol),
                           lambda v, tau, g=g0: mismatch(v) <= (1.0 - tau / 4.0) * g)
         if res is None:
-            break
+            # a stall: bring back cells that were pushed out, cut saturated cells to what they
+            # hold, and go on; stop only when neither applies
+            acted = False
+            short = target - vol > tol_abs
+            dead = (vol == 0) & short
+            # a short cell the guarded step cannot move gets a lift of its own: raised, the others
+            # held, to the weight at which it wins the voxels it lacks among its candidates. First
+            # for a cell the Hessian cannot see (no face measurable on both sides): one
+            # endothelial cell of a 160 px heart tile, 34 um^3 short in a one-voxel layer between
+            # cells of weight 400-600, was offered 0.5 of the ~60 it needed. Then for every short
+            # resolved cell: a 512 px flexible world stalled at 33 steps with 89 cells of 30-150
+            # voxels 1.5-14% short, none saturated or faceless, each with 2-30x its target in
+            # candidate voxels; lifted at each stall it converged in 83 steps (2026-11-30). The
+            # lift only acts on a stall, so a solve that converges by Newton is unchanged.
+            lift = short & ~dead & ~unresolved
+            # and the mirror: a resolved cell OVER its target is lowered, the others held, to
+            # the weight at which it gives up the voxels it holds too many -- mostly saturated
+            # cells (past their farthest candidate's cost) that Newton cannot pull back through
+            # the guard; 2 of 12 flexible tiles of a 160 px smoke run were re-drawn for one
+            # (2026-11-30)
+            drop = (vol - target > tol_abs) & ~unresolved
+            if revived < revive and (dead | lift | drop).any():
+                gap = _win_gap(c0, nb, w, dead)
+                if lift.any():
+                    gl = _win_gap(c0, nb, w, lift, need=np.ceil((target - vol) / dv))
+                    gap = np.where(lift, gl, gap)
+                if drop.any():
+                    gd = _lose_gap(c0, nb, w, owner, drop, need=np.ceil((vol - target) / dv))
+                    gap = np.where(drop, -gd, gap)
+                up = (dead | lift | drop) & np.isfinite(gap)
+                if up.any():
+                    w = w.copy()
+                    sgn = np.where(drop, -1.0, 1.0)[up]
+                    w[up] += gap[up] * (1.0 + 1e-6) + sgn * 1e-6 * (np.abs(w[up]) + 1.0)
+                    v_before = vol
+                    owner, vol = assign(c0, nb, w, n, dv)
+                    # the voxels a lifted cell wins come from its neighbours, which may now sit
+                    # under the floor no step can then respect: their floor restarts at half
+                    # what they hold, the brief's 1/2 min(V0, V*) with V0 taken here
+                    fell = (vol < floor) & (vol < v_before)
+                    floor = np.where(fell, 0.5 * vol, floor)
+                    revived += 1
+                    acted = True
+            sat = (w > cmax) & (vol < target - tol_abs)
+            if clip_saturated and sat.any():
+                target[sat] = vol[sat]
+                clipped |= sat
+                tol_abs = np.maximum(tol * target, floor_voxels * dv)
+                band = float(deadband) * tol_abs
+                floor = np.minimum(floor, np.maximum(target - tol_abs, 0.0))
+                acted = True
+            if not acted:
+                break
+            g0 = mismatch(vol)
+            history.append(g0)
+            continue
         w, owner, vol = res
         g0 = mismatch(vol)
         history.append(g0)
@@ -283,8 +483,12 @@ def solve_weights(c0, nb, target, shape, spacing, free_slope, w0=None, tol=2e-3,
             w, owner, vol = res
             l1 = float(np.abs(target - vol).sum())
             polished += 1
-    err = np.abs(vol - target) / np.maximum(target, 1e-30) if n else np.zeros(0)
+    err = np.abs(vol - target0) / np.maximum(target0, 1e-30) if n else np.zeros(0)
+    inside = np.abs(vol - target) <= tol_abs
     return dict(w=w, owner=owner, vol=vol, steps=steps, polish_steps=polished, converged=done(vol),
+                converged_resolved=bool(np.all(inside | unresolved)), target=target,
+                clipped=clipped, volume_clipped=float((target0 - target).sum()),
+                unresolved=unresolved, revived=revived,
                 err=float(err.max()) if n else 0.0, history=history)
 
 
@@ -319,6 +523,10 @@ class TopK:
             raise IndexError(f"population {group} but TopK was built for {len(self.ks)}; pass one "
                              f"k per population, e.g. TopK(n_vox, k=[6, 6]) for big + small cells.")
         kb, nb, cb = self.key[group], self.nb[group], self.c0[group]
+        if kernels.topk_offer is not None:
+            kernels.topk_offer(kb, nb, cb, int(cell), flat, np.asarray(cost, np.float32),
+                               np.asarray(key, np.float32))
+            return
         slot = np.argmax(kb[flat], axis=1)
         worst = kb[flat, slot]
         better = np.asarray(key, np.float32) < worst
@@ -330,9 +538,17 @@ class TopK:
         kb[f, s] = np.asarray(key, np.float32)[better]
 
     def arrays(self, dtype=np.float64):
-        """(c0, nb) for solve_weights; empty slots carry c0 = +inf. float32 halves the memory of
-        a 3D block (1.2M voxels x 20 candidates: 96 MB instead of 192) at a cost resolution of
-        ~1e-7 relative, far below one voxel's worth of weight."""
-        nb = np.concatenate(self.nb, axis=1)
-        c0 = np.concatenate(self.c0, axis=1).astype(dtype, copy=False)
-        return np.where(nb >= 0, c0, dtype(np.inf)), nb
+        """(c0, nb) for solve_weights; empty slots carry c0 = +inf (offer writes a slot's cost and
+        id together, so an empty slot still holds its initial inf). float32 halves the memory of a
+        3D block (1.2M voxels x 20 candidates: 96 MB instead of 192) at a cost resolution of ~1e-7
+        relative, far below one voxel's worth of weight. CONSUMES the TopK: its buffers are handed
+        over or freed as they are joined, so a 512 px solve grid does not hold them twice."""
+        self.key = None
+        if len(self.nb) == 1:
+            nb, c0 = self.nb[0], self.c0[0]
+        else:
+            nb = np.concatenate(self.nb, axis=1)
+            self.nb = None
+            c0 = np.concatenate(self.c0, axis=1)
+        self.nb = self.c0 = None
+        return c0.astype(dtype, copy=False), nb

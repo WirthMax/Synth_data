@@ -4,6 +4,12 @@ from scene import n_sh
 
 class Tape(object):
     def __init__(self, seed, size=201, K=20, n_ch_max = 20):
+        # None means "a fresh tissue every run" (config.SEED), but every side stream -- the v4
+        # scene (geometry.rng), drawTissueBg, drawExpr -- keys on an INTEGER seed, so draw one here
+        # and keep it: the run stays fresh yet is reproducible from tape.seed afterwards. An int
+        # seed passes through untouched, so every seeded render is bit-identical.
+        if seed is None:
+            seed = int(np.random.SeedSequence().entropy % 2**63)
         self.seed = seed
         self.size = size
         self.K = K
@@ -103,13 +109,6 @@ class Tape(object):
         seed, like drawTissueBg, so the main stream -- and every geometry draw -- is untouched."""
         self.z_expr = np.random.default_rng([int(self.seed), 7002]).standard_normal(
             (n_cand, n_ch)).astype(np.float32)
-
-    def drawMatrix(self, shape=(6, 160, 160), n_field=3):
-        """White fields for the extracellular matrix textures (flexible_types.sample_background),
-        each paired with a gate field for cluster-type textures. Own stream, see drawExpr."""
-        rng = np.random.default_rng([int(self.seed), 7003])
-        self.matrix_noise = rng.standard_normal((n_field, *shape), dtype=np.float32)
-        self.matrix_gate = rng.standard_normal((n_field, *shape), dtype=np.float32)
 
     def side_rng(self, stream):
         """A v4 side stream for this tape's seed, by name (geometry.rng.SIDE_STREAMS: "materials",

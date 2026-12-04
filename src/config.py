@@ -48,20 +48,9 @@ def set_field(n):
     TISSUE_VOL = (TISSUE_VOL[0], n, n)
     N_CAND = int(round(2500 * n * n / FIELD_REF ** 2))
 
-# which tissue builder runs. "legacy" is the star-shaped cells thinned at one MIN_DIST and packed by
-# the GROW tessellation (scene.build_scene), bit-identical to every run up to run16; "partition" is
-# v4: compartments, the shape grammar and the volume-constrained partition (src/geometry/). Legacy
-# stays the default until the partition engine's Phase 6 review is accepted.
-GEOMETRY_ENGINES = ("legacy", "partition")
-GEOMETRY_ENGINE = "legacy"
-
-
-def set_engine(name):
-    """Choose the tissue builder for this process (`run_v3.py gen --engine`)."""
-    global GEOMETRY_ENGINE
-    if name not in GEOMETRY_ENGINES:
-        raise ValueError(f"unknown geometry engine {name!r}; choose one of {GEOMETRY_ENGINES}")
-    GEOMETRY_ENGINE = name
+# ONE tissue builder: the v4 volume-constrained partition (src/geometry/). The legacy GROW
+# tessellation and the engine switch were removed on 2026-11-29 (Max: "this is all on a new branch,
+# we don't need legacy"); every run up to run16 was made by the GROW tessellation at a6e8766.
 
 
 # The CellGeometry bounds exactly as they stood when v4 began (2026-11-27, src at a6e8766). The
@@ -72,7 +61,7 @@ def set_engine(name):
 # nucleus in every bundle ever written.
 LEGACY_GEOM_BOUNDS = dict(RADIUS=(4.0, 48.0), ELONG=(0.3, 15.0), ROUGH=(0.0, 0.50),
                           BETA=(0.5, 4.0), NUC_FRAC=(0.10, 0.80), NUC_ELONG=(0.3, 5.0),
-                          NUC_CORR=(0.0, 1.0), NUC_OFFSET=(0.0, 1.0))
+                          NUC_CORR=(0.0, 1.0), NUC_POS=(0.0, 1.0))
 
 # frozen noise fields
 N_POOLS = 12
@@ -187,7 +176,117 @@ VIS = dict(min_area_px=15, min_visible_cells=3, min_frac=0.08)
 # indices 1, 2, ... (fixed across samples so C is constant for the model). Add a kind here when a
 # new BaseStructure subclass is introduced.
 CONTEXT_KINDS = ("ordered", "vessel")
+# v4 compartment kind -> context, while the model's context count stays fixed (C = 3; the brief's
+# per-context PACK head that changes C is Phase 12). Kinds not listed are background (context 0):
+# background, septa, glass. Decision Max, 2026-11-29.
+KIND_TO_CONTEXT = dict(bundle="ordered", lobule="ordered", lumen="vessel", endothelium="vessel",
+                       iel="vessel", media="vessel", adventitia="vessel")
+# The v4 Phase 3 test case (Max: "a generic library, with heart as the test case"): five
+# archetypes reshaped onto five drawn lineage types (flexible_types.heart_world), then a myocardial
+# bundle of myocytes on a lattice in fascicles wrapped by septa, an arteriole with endothelium /
+# media / adventitia, and stroma around them. VOL in um^3; geometry as CellGeometry (NUC_FRAC is the
+# nucleus : equivalent-sphere radius). Myocytes are still star-shaped ellipsoids here (the capsule
+# skeleton is Phase 4), so ELONG stays at 6 rather than the gallery's capsule of 7. Fascicles
+# of 150 um: at 60 um one held 0-9 myocytes of 1.5e4 um^3 and its kappa swung 0.4-3.2.
+# ARRANGE / ORDER are each type's CellPlacement and ALIGN its pull to the local frame (2026-11-30,
+# when compartments became spawn fields and the arrangement moved from the compartment to the
+# type). The endothelial cell is a FLAT DISC (ELONG 0.15, its axis -- the disc normal -- turned
+# radial by the endothelium's ORIENT 'radial', NUC_ELONG < 1 so its nucleus is flat too): the
+# cells are free to bulge into the lumen, and only their own flatness keeps it open. 3.0 um thick
+# and 20 um across at 700 um^3; the brief's endothelial cell (FLAT 7) is 2.2 um thick.
+# ROUGH 0.2 and ORDER 0.5 (2026-12-01, Max: "still looks too rigid"): at ROUGH 0.03-0.1 and ORDER
+# 0.8 the myocytes were smooth lenses in near-perfect rows and the smooth muscle perfect
+# concentric bands (visually checked, notebooks/v4_geometry.ipynb); the class default is 0.25.
+# Lymphocytes stay smooth (the brief's gallery: 0.03) and the flat endothelium gentler (0.1), so
+# its lining stays closed
+HEART = dict(
+    types=dict(
+        myocyte=dict(VOL=1.5e4, VOL_CV=0.2, ELONG=6.0, ROUGH=0.2, NUC_FRAC=0.45, NUC_ELONG=2.2,
+                     ALIGN=1.0, ARRANGE="lattice", ORDER=0.5,
+                     geom=dict(CAPS=1.0, BEND=0.15, ROUGH_AX=0.1, NUC_POS=0.0)),
+        fibroblast=dict(VOL=600.0, VOL_CV=0.25, ELONG=4.0, ROUGH=0.2, NUC_FRAC=0.6, NUC_ELONG=3.0,
+                        ALIGN=0.8, ARRANGE="random", ORDER=0.5,
+                        geom=dict(CAPS=0.35, FLAT=1.8, ROUGH_AX=0.2),
+                        procs=dict(N_PROC=2, POLARITY=4, ARBOR=14, PROC_W=1.3, TAPER=1.2,
+                                   PERSIST=80)),
+        endothelial=dict(VOL=700.0, VOL_CV=0.2, ELONG=0.15, ROUGH=0.1, NUC_FRAC=0.45,
+                         NUC_ELONG=0.4, ALIGN=1.0, ARRANGE="ring", ORDER=0.5),
+        smc=dict(VOL=1000.0, VOL_CV=0.2, ELONG=8.0, ROUGH=0.2, NUC_FRAC=0.55, NUC_ELONG=4.0,
+                 ALIGN=1.0, ARRANGE="ring", ORDER=0.5, geom=dict(CAPS=0.15, NUC_POS=0.0)),
+        lymphocyte=dict(VOL=200.0, VOL_CV=0.15, ELONG=1.0, ROUGH=0.03, NUC_FRAC=0.8,
+                        NUC_ELONG=1.0, ALIGN=0.0, ARRANGE="random", ORDER=0.5)),
+    cover=0.97, bundle=dict(FRAC=0.85, ASPECT=3.0, SIMILARITY=0.8),
+    lumen_um=8.0, lobule_um=150.0, septum_um=3.0, myo_pack=0.85, endo_um=0.5,
+    # the endothelium's spawning layer, um: the cells are free, so the layer only sets where they
+    # are born and how many (PACK of its volume); a lining covers PACK x layer / its cells' mean
+    # thickness (4/3 their half-thickness, 2.1 um here) of the lumen -- 65% at the class default
+    # 1.5 um (measured gaps, 2026-11-30), ~1.1 (closed, slightly squeezed) at 2.5
+    endothelium_um=2.5,
+    # spawning edges (Recipe.BORDER_UM): the bundle (where no fascicle covers it) frays into its
+    # stroma over about a myocyte width, the adventitia into the stroma; endothelium, media,
+    # septa and fascicles are clean lines
+    bundle_border_um=12.0, adventitia_border_um=10.0)
+# HEART shapes (Phase 4, 2026-12-04): the archetype library's grammar on the preset's own volumes
+# -- capsule myocytes with a central nucleus sized to their width (NUC_FRAC 0.45, the gallery's;
+# 0.25 was tuned when NUC_FRAC meant the equivalent sphere and now gives a 7 x 3 um nucleus),
+# fibroblasts as flattened spindles with two polar tails, smooth muscle a near-ellipsoid spindle
+# with a central nucleus. ROUGH_AX 0.1 on myocytes: the gallery's 0.25 made them knobbly
+# (visually checked). The endothelium stays the ELONG 0.15 disc: a FLAT 7 ribbon needs its flat
+# axis turned radial, which the frames do not do yet.
+# HEART myo_pack / endo_um (2026-11-30, both inside the brief's heart ranges 0.85-0.95 / 0.5-2 um):
+# PACK COUNTS MYOCYTES AFTER THEIR SHEATH, and a 1.5e4 um^3, ELONG 6 myocyte carries ~4000 um^2 of
+# cell-cell face, so a sheath of ENDO_UM costs ENDO_UM / 2 x 4000 um^3 of it -- 13% of the cell at
+# 1 um. The first preset (PACK 0.9, 1 um) needed cells + sheath = 1.02 of the bundle: the inflation
+# hit its cap and the lobules kept 0.855. At 0.85 and 0.5 um it is ~0.91.
+# The v4 archetype library (brief Stage 1b gallery; geometry.shape): R is the reference radius
+# R_ref in um (the type-mean cell's cross-section scale; its VOL follows from the grammar,
+# geometry.shape.type_volume), geom the CellGeometry knobs, procs the CellProcesses ones (None:
+# none). Unlisted knobs take the BRIEF's defaults, which ARCHETYPE_BASE spells out where the class
+# default differs (the class keeps ELONG 1.6 / NUC_ELONG 1.6 / NUC_POS 1 for the lineage prior).
+# The adipocyte's lipid VACUOLE 0.9 is Phase 5 and not here yet. The 16 are the brief's gallery
+# verbatim; their packing roles and Composition ranges come with Phases 5 and 8.
+ARCHETYPE_BASE = dict(ELONG=1.0, NUC_ELONG=1.0, NUC_POS=0.0)
+ARCHETYPES = dict(
+    lymphocyte=dict(R=3.6, geom=dict(ROUGH=0.03, NUC_FRAC=0.86)),
+    plasma_cell=dict(R=5.2, geom=dict(ELONG=1.35, NUC_FRAC=0.5, NUC_POS=0.85)),
+    neutrophil=dict(R=5.0, geom=dict(LOBES=3, NUC_FRAC=0.42)),
+    macrophage=dict(R=8.5, geom=dict(ROUGH=0.18, NUC_ELONG=1.6, NUC_POS=0.5),
+                    procs=dict(N_PROC=4, ARBOR=9, PROC_W=2.4, TAPER=1.0, PERSIST=14)),
+    fibroblast=dict(R=4.5, geom=dict(ELONG=5.0, CAPS=0.35, FLAT=1.8, NUC_ELONG=3.0, NUC_FRAC=0.6),
+                    procs=dict(N_PROC=2, POLARITY=4, ARBOR=14, PROC_W=1.3, TAPER=1.2,
+                               PERSIST=80)),
+    smooth_muscle=dict(R=4.2, geom=dict(ELONG=10.0, CAPS=0.15, NUC_ELONG=4.0, NUC_FRAC=0.55)),
+    cardiomyocyte=dict(R=7.5, geom=dict(ELONG=7.0, CAPS=1.0, BEND=0.15, NUC_ELONG=2.2,
+                                        NUC_FRAC=0.45)),
+    branched_cardiomyocyte=dict(R=7.0, geom=dict(ELONG=6.0, CAPS=1.0),
+                                procs=dict(N_PROC=1, LEAD=1.01, LEAD_DIR=(0.85, 0.5, 0.0),
+                                           ARBOR=34, PROC_W=6.0, TAPER=0.1, PERSIST=400)),
+    skeletal_muscle=dict(R=9.0, geom=dict(ELONG=8.0, CAPS=1.0, NUC_COUNT=5, NUC_POS=1.0,
+                                          NUC_FLAT=3.0, NUC_ELONG=2.5, NUC_FRAC=0.35)),
+    adipocyte=dict(R=38.0, geom=dict(ROUGH=0.02, NUC_FRAC=0.12, NUC_POS=1.0, NUC_FLAT=5.0,
+                                     NUC_ELONG=1.5)),
+    endothelial=dict(R=5.5, geom=dict(ELONG=2.6, FLAT=7.0, NUC_ELONG=2.2, NUC_FRAC=0.9,
+                                      NUC_FLAT=2.0)),
+    columnar_epithelial=dict(R=5.0, geom=dict(ELONG=3.2, CAPS=0.8, NUC_AX=-0.55, NUC_ELONG=1.8,
+                                              NUC_FRAC=0.6)),
+    astrocyte=dict(R=4.5, geom=dict(NUC_FRAC=0.6),
+                   procs=dict(N_PROC=10, ARBOR=22, BRANCH=0.07, PROC_W=1.0, TAPER=1.2,
+                              PERSIST=25)),
+    microglia=dict(R=3.8, geom=dict(ELONG=1.5, NUC_ELONG=1.8, NUC_FRAC=0.65),
+                   procs=dict(N_PROC=5, ARBOR=26, BRANCH=0.08, PROC_W=0.7, TAPER=0.8,
+                              PERSIST=14)),
+    pyramidal_neuron=dict(R=8.0, geom=dict(ELONG=1.3, NUC_FRAC=0.5),
+                          procs=dict(N_PROC=6, LEAD=2.6, LEAD_W=1.8, LEAD_DIR=(0.0, 0.0, 1.0),
+                                     ARBOR=34, BRANCH=0.035, PROC_W=1.4, TAPER=1.2, PERSIST=45)),
+    purkinje_neuron=dict(R=10.0, geom=dict(NUC_FRAC=0.45),
+                         procs=dict(N_PROC=1, ARBOR=70, BRANCH=0.11, PROC_W=2.6, TAPER=1.6,
+                                    PERSIST=60, PLANAR=0.97)),
+)
 IGNORE_LABEL = 255
+# the extracellular matrix's materials, in this order everywhere (geometry/matrix.py): the
+# basement membrane (laminin, collagen IV), interstitial fibrillar collagen (I / III), the ground
+# substance (glycosaminoglycans, plasma proteins) and the elastic lamina
+ECM_MATERIALS = ("basement", "collagen", "gag", "elastin")
 # This should be larger than the possible amount of cells that can be generated
 ARTIFACT_ID0 = 100000
 # marker localisation: a marker's intensity band sits at a continuous position `mu` along tau
@@ -315,13 +414,66 @@ WIDE_PRIOR = dict(
     BAND_WIDTH_SD=0.5, BAND_SHARP_SD=0.3,
     # the shared background: n_bg hidden patterns every channel mixes (see
     # flexible_types.sample_background), a type's level on each lognormal with BG_TYPE_SD, and
-    # n_matrix extracellular textures. MATRIX_REL is the matrix brightness of an ordinary channel
-    # relative to its cell background; ECM_LEVEL the matrix brightness of an extracellular marker.
+    # the extracellular matrix (ECM below). MATRIX_REL is the matrix brightness of an ordinary
+    # channel relative to its cell background (its autofluorescence); ECM_LEVEL the brightness of
+    # a fully occupied voxel of the material an extracellular marker binds.
     # BG_TEXTURE_S caps the shared patterns' texture strength: at the antibody range (up to 2,
     # exp(2 z)) they were a field of hot blobs, where real unspecific signal is a mild relief.
     BG_TEXTURE_S=(0.15, 0.9),
-    n_bg=(1, 3), BG_TYPE_SD=0.7, BG_CELL_CV=(0.0, 0.5), n_matrix=(1, 3), MATRIX_REL=(0.03, 2.0),
-    ECM_LEVEL=(1.0, 60.0), p_peri=0.5, PERI=(0.3, 1.5), PERI_UM=(0.3, 1.5),
+    n_bg=(1, 3), BG_TYPE_SD=0.7, BG_CELL_CV=(0.0, 0.5), MATRIX_REL=(0.03, 2.0),
+    # 2026-12-01: (1, 60) -> (3, 200) with the material model. A level was the mean brightness in
+    # open matrix of a texture filling it; it is now the brightness of a FULLY occupied voxel of a
+    # thin structure -- an edge-on basement membrane fills ~0.45 of its voxels, a 0.5 um fibre
+    # ~0.4 of its plane -- and at 2.6 the heart tile's collagen channel sat in the camera noise.
+    # The cell markers' range is 0.9-270 (EXPR_GAIN 30)
+    ECM_LEVEL=(3.0, 200.0),
+    # the extracellular matrix (geometry.matrix.ecm_fields; flexible_types.sample_ecm), nuisance,
+    # its materials ECM_MATERIALS,
+    # per tile. Ranges are uniform unless named in log_keys. 2026-12-01: replaces the block-wide
+    # random matrix textures, whose straight fibres ran across cells (geometry/matrix.py).
+    ECM=dict(
+        # basement membrane: each lineage type carries one with p_bm (myocytes, endothelium,
+        # smooth muscle, adipocytes do; fibroblasts and leukocytes do not), at a lognormal weight
+        p_bm=0.5, BM_SD=0.3,
+        # interstitial collagen, the volume share VF of the extracellular space it may fill, per
+        # compartment kind: sparse endomysium round the myocytes of a bundle or fascicle, dense
+        # perimysium in septa, a dense coat in a vessel's adventitia, loose stroma in between
+        VF=dict(background=(0.2, 0.7), bundle=(0.05, 0.4), lobule=(0.05, 0.4),
+                septum=(0.4, 0.9), endothelium=(0.0, 0.1), media=(0.05, 0.3),
+                adventitia=(0.5, 1.0)),
+        # its fibres: FILL the share of that space they fill; FIBRE_UM their thickness (FWHM);
+        # LENGTH_UM their mean length (a fibre stops earlier where it meets a cell); CRIMP_UM /
+        # CRIMP_PERIOD_UM the wave (0: straight); WRAP_UM how close to a cell they turn along its
+        # surface; COHERENCE how strictly they follow the tissue's direction (0: a random
+        # weave); HELIX_DEG the adventitial fibres' angle off the vessel axis
+        FILL=(0.25, 0.7), FIBRE_UM=(0.4, 1.5), LENGTH_UM=(6.0, 30.0), CRIMP_UM=(0.0, 1.2),
+        CRIMP_PERIOD_UM=(4.0, 15.0), WRAP_UM=(0.5, 4.0), COHERENCE=(0.4, 1.0),
+        HELIX_DEG=(0.0, 60.0),
+        # ground substance (glycosaminoglycans, plasma proteins): a per-kind level in the same
+        # space, with a mild lognormal texture of correlation GAG_UM and strength GAG_S
+        GAG=dict(background=(0.1, 0.5), bundle=(0.05, 0.3), lobule=(0.05, 0.3),
+                 septum=(0.1, 0.4), endothelium=(0.0, 0.2), media=(0.05, 0.3),
+                 adventitia=(0.1, 0.4)),
+        GAG_UM=(1.0, 5.0), GAG_S=(0.1, 0.5),
+        # the internal elastic lamina's holes (fenestrae): the share of its area they take. 3-58%
+        # measured from feed arteries to 2nd-order arterioles, holes 1.4-3.5 um across (Kirby 2013,
+        # rat skeletal muscle), so the lamina is a broken line that differs between z planes
+        IEL_HOLES=(0.03, 0.5),
+        log_keys=("FIBRE_UM", "LENGTH_UM", "CRIMP_PERIOD_UM", "WRAP_UM", "GAG_UM"),
+        # what an extracellular marker binds (geometry.matrix.MATERIALS weights) and how often:
+        # laminin / collagen IV the basement membrane, collagen I / III the fibres, fibronectin
+        # both and the ground substance, elastin the elastic lamina
+        MARKERS=dict(basement=(0.35, dict(basement=1.0, gag=0.05)),
+                     collagen=(0.35, dict(collagen=1.0, basement=0.1)),
+                     fibronectin=(0.2, dict(collagen=0.6, basement=0.4, gag=0.3)),
+                     elastin=(0.1, dict(elastin=1.0))),
+        # an ordinary channel's matrix autofluorescence per material, x its tissue_bg x MATRIX_REL,
+        # each jittered by a Dirichlet share (mean 1). Scaled so a typical tile's OPEN matrix --
+        # collagen occupancy ~0.15, ground ~0.3 -- shows ~1 x MATRIX_REL x tissue_bg, what
+        # MATRIX_REL meant for the block-wide textures before 2026-12-01 (at 0.5 / 0.25 the
+        # interstitium came out ~7x dimmer); elastin the strongest per voxel, as tissue
+        # autofluorescence is. VERIFY on blank channels
+        AF_REL=dict(basement=1.0, collagen=3.0, gag=2.0, elastin=3.0)),
     # optics, per tile. The objective is not known (# VERIFY): the MACSima literature says 20x/0.75,
     # the first calibration here assumed 0.45, so NA is a nuisance drawn from a bank (a bank, not a
     # range, so the PSF kernels cache). FOCUS_UM is where the focal plane sits relative to the

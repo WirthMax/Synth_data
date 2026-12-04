@@ -201,7 +201,7 @@ class CellGeometry(ParamHolder):
         "small -> finer crenulation. Does NOT change how rough the cell is.",
     )
     ELONG: P = P(
-        0.3,
+        0.1,
         15.0,
         0.05,
         1.6,
@@ -209,20 +209,66 @@ class CellGeometry(ParamHolder):
         note="elong",
         comment="volume-preserving aspect ratio, LONG : SHORT. >1 prolate (rod), 1 = sphere, "
         "<1 oblate. The semi-axes are R x elong^(2/3) along and R x elong^(-1/3) across, so 5 is a "
-        "cell 2.9 R long and 0.58 R wide (a cardiomyocyte), 10 is 4.6 R x 0.46 R. RENAMED MEANING "
-        "2026-11-16: the stretch used to be (elong, elong^-1/2), i.e. a true ratio of elong^1.5 -- "
-        "an old ELONG of 7 is 18.5 in these units. See scene._stretch.",
+        "cell 2.9 R long and 0.58 R wide (a cardiomyocyte), 10 is 4.6 R x 0.46 R; 0.15 is a disc "
+        "0.56 R thick and 3.8 R across (a flat endothelial or mesothelial cell, its body axis the "
+        "disc normal). RENAMED MEANING 2026-11-16: the stretch used to be (elong, elong^-1/2), i.e. "
+        "a true ratio of elong^1.5 -- an old ELONG of 7 is 18.5 in these units. See scene._stretch. "
+        "Lower bound 0.3 -> 0.1 on 2026-11-30 so a lining can be one line of flat cells; theta "
+        "keeps the legacy bounds (config.LEGACY_GEOM_BOUNDS) and the wide prior its own range. "
+        "In the v4 shape grammar (geometry.shape) ELONG is the FREE SHAPE's long:short ratio, "
+        "split by CAPS between the metric and a skeleton.",
+    )
+    # the v4 shape grammar's body knobs (geometry.shape; brief Stage 1b). All 0 / 1 is the plain
+    # star-shaped ellipsoid above, bit for bit the cost the partition used before Phase 4
+    CAPS: P = P(
+        0.0, 1.0, 0.05, 0.0, "caps", note="caps",
+        comment="how ELONG is made: 0 an ellipsoid (the metric carries all of it, round tapering "
+        "ends), 1 a capsule (a segment skeleton carries it, constant cross-section and blunt "
+        "ends: a myocyte). The metric takes ELONG^(1 - CAPS), the skeleton the rest, so the free "
+        "shape stays ELONG:1 whatever CAPS is. Ignored for ELONG <= 1 (a disc cannot be a "
+        "capsule). Orthogonal to ELONG and to size.",
+    )
+    FLAT: P = P(
+        1.0, 8.0, 0.1, 1.0, "flat", note="flat",
+        comment="middle : short axis of the cross-section (body x : body y), volume-preserving: "
+        "1 a round cross-section, 7 a ribbon 7x wider than thick (an endothelial cell; a "
+        "fibroblast ~1.8). The short axis is body y, so a flat cell's ROLL decides which way its "
+        "face points.",
+    )
+    BEND: P = P(
+        0.0, 0.5, 0.01, 0.0, "bend", note="bend",
+        comment="curvature of the skeleton: it is offset along body x by BEND z^2 / (h_skel + "
+        "R_ref), so 0.15 bows a myocyte's ends ~1 um off its axis. Only acts with a skeleton "
+        "(CAPS > 0 and ELONG > 1).",
+    )
+    CORR: P = P(
+        0.2, 1.0, 0.05, 0.5, "corr", note="corr",
+        comment="correlation length of the along-skeleton wobble, in units of the cell's reference "
+        "radius: 0.2 a beaded, knobbly rod, 1 slow swellings over a cell width.",
+    )
+    ROUGH_AX: P = P(
+        0.0, 0.5, 0.01, 0.25, "rough_ax", note="rough ax",
+        comment="SD of log-radius of the along-skeleton wobble (same units as ROUGH; the brief's "
+        "default is ROUGH, so set the two together). The harmonics of ROUGH vary only round a "
+        "long cell's circumference; this adds variation along it. Faded in by the skeleton's "
+        "share of the cell's length, h_skel / (h_skel + R_ref a1), so a point-skeleton cell has "
+        "none and CAPS 0 -> 0.01 does not switch it on in one step.",
     )
 
     # 2) NUCLEUS
     NUC_FRAC: P = P(
-        0.10,
-        0.80,
+        0.02,
+        0.90,
         0.01,
         0.25,
         "nuc_frac",
         note="nuc frac",
-        comment="nucleus:cell equivalent-RADIUS ratio -> volume ratio is nuc_frac**3.",
+        comment="nucleus : cell radius. In the v4 shape grammar the nucleus's radius is NUC_FRAC x "
+        "the cell's CROSS-SECTION radius R_ref sqrt(a2 a3) (geometry.shape), so a round cell's "
+        "nucleus holds NUC_FRAC^3 of its volume and a long one's proportionally less: 0.86 a "
+        "lymphocyte, 0.45 a myocyte (a nucleus a quarter of its width), 0.12 an adipocyte. Class "
+        "bounds 0.10-0.80 -> 0.02-0.90 on 2026-12-04 (brief); theta and the wide prior keep the "
+        "legacy bounds (config.LEGACY_GEOM_BOUNDS).",
     )
     NUC_ROUGH: P = P(
         0.0,
@@ -243,7 +289,7 @@ class CellGeometry(ParamHolder):
         comment="nuclear spectral tilt. Large -> a few fat lobes; small -> finer crenulation.",
     )
     NUC_ELONG: P = P(
-        0.3,
+        0.1,
         5.0,
         0.05,
         1.6,
@@ -252,7 +298,9 @@ class CellGeometry(ParamHolder):
         comment="volume-preserving aspect ratio (long : short) of the nucleus, along the "
         "CELL's long axis. The value actually used is clamped per cell to what fits inside the "
         "stretched cell (scene.nuc_elong_fit): free at small NUC_FRAC, forced toward the cell's "
-        "own ELONG as the nucleus fills it.",
+        "own ELONG as the nucleus fills it. Lower bound 0.3 -> 0.1 on 2026-11-30 with ELONG's, so "
+        "a flat cell's nucleus can be flat enough to fit; theta and the wide prior keep the legacy "
+        "bounds (config.LEGACY_GEOM_BOUNDS).",
     )
     NUC_CORR: P = P(
         0.0,
@@ -263,15 +311,44 @@ class CellGeometry(ParamHolder):
         note="nuc corr",
         comment="how much the nuclear outline mirrors the cell's",
     )
-    NUC_OFFSET: P = P(
+    NUC_POS: P = P(
         0.0,
         1.0,
         0.05,
         1.0,
-        "nuc_offset",
-        note="nuc offset",
-        comment="nuclear displacement as a fraction of the free cytoplasmic room. "
-        "0 puts the nucleus exactly on the tessellation seed -> trivially recoverable.",
+        "nuc_pos",
+        note="nuc pos",
+        comment="radial position of the nucleus, as a share of the room between the skeleton and "
+        "the membrane toward a frozen side (geometry.shape). Each cell takes NUC_POS^(3^(2u-1)) "
+        "with its own frozen u, so a type's nuclei scatter about NUC_POS -- 0.5 spreads them "
+        "from 0.13 to 0.79 of the room -- and the spread closes at both ends: 0 is every nucleus "
+        "on the skeleton (trivially recoverable), 1 every nucleus against the membrane (an "
+        "adipocyte, a skeletal muscle fibre). REPLACES NUC_OFFSET (2026-12-04, Max), which "
+        "scaled a uniform per-cell magnitude and so could never put all of a type's nuclei on "
+        "the membrane.",
+    )
+    NUC_AX: P = P(
+        -1.0, 1.0, 0.05, 0.0, "nuc_ax", note="nuc ax",
+        comment="axial position of the nucleus along the skeleton, as a share of its half-length: "
+        "-0.55 a basal nucleus in a columnar cell. No effect on a point-skeleton cell.",
+    )
+    NUC_FLAT: P = P(
+        1.0, 6.0, 0.1, 1.0, "nuc_flat", note="nuc flat",
+        comment="flattening of the nucleus against the membrane it is pushed toward: its radial "
+        "axis x NUC_FLAT^(-1/2), the third axis x NUC_FLAT^(1/2), volume kept. 5 is the crescent "
+        "of an adipocyte's nucleus, 1 none.",
+    )
+    LOBES: P = P(
+        1.0, 4.0, 1.0, 1.0, "lobes", note="lobes",
+        comment="number of nuclear lobes, rounded: k > 1 puts k spheres of 0.55 x the nuclear "
+        "radius on an arc, joined by connectors of 0.22 x it (a neutrophil 3, a megakaryocyte 4). "
+        "A lobe appearing is a discrete event (allowed by the brief's invariant 4).",
+    )
+    NUC_COUNT: P = P(
+        1.0, 8.0, 1.0, 1.0, "nuc_count", note="nuc count",
+        comment="number of nuclei, rounded: n > 1 spaces them along the skeleton at linspace(-0.8, "
+        "0.8) x its half-length on alternating sides (skeletal muscle 5, a binucleate myocyte 2). "
+        "Discrete, like LOBES.",
     )
     RIM: P = P(
         0.0,
@@ -562,6 +639,122 @@ AFFINITY_P = P(
 
 
 @dataclass
+class CellShape(ParamHolder):
+    """A type's size the v4 way: SIZE IS A VOLUME, and the partition gives every cell exactly the
+    volume it was dealt (v4 brief, Stage 1b). It replaces CellGeometry.RADIUS as the size. The
+    shape grammar's body and nucleus knobs live on CellGeometry beside ELONG and NUC_FRAC, its
+    processes on CellProcesses. A type without one gets VOL from its RADIUS
+    (geometry.seeding.type_volumes)."""
+
+    VOL: P = P(30.0, 1.8e6, 1.0, 1000.0, "vol", tf="log", note="vol um3",
+               comment="mean cell volume in um^3 (equivalent-sphere radius 1.9-75 um): 200 a "
+                       "lymphocyte, 1e4 a cardiomyocyte cross-section chunk, 1e6 an adipocyte. "
+                       "The cell count FOLLOWS from it: N = PACK |C| / sum_t pi_t VOL_t. Upper "
+                       "bound raised from the brief's 3e5 on 2026-11-27 so 150 um adipocytes fit.")
+    VOL_CV: P = P(0.05, 0.5, 0.01, 0.2, "vol cv", note="vol cv",
+                  comment="per-cell volume CV: V = VOL exp(sigma z - sigma^2 / 2), sigma = "
+                          "sqrt(log(1 + CV^2)), so the mean stays VOL. 0.2 ~ +-20% between "
+                          "cells of a type. Orthogonal to VOL.")
+
+
+@dataclass
+class CellProcesses(ParamHolder):
+    """A type's processes: dendrites, a fibroblast's two tails, a macrophage's pseudopods, a
+    branched myocyte's side arm (v4 brief, Stage 1b; geometry.shape grows them). Each cell grows
+    up to 12 primary processes as persistent walks from its body, branching as it goes, every draw
+    addressed by (cell, branch path, step) so changing BRANCH or N_PROC leaves every branch that
+    exists in both settings exactly where it was. A process is a chain of 1 um tapered segments;
+    its cost is the distance to the chain over its local radius, soft-unioned with the body.
+
+    LENGTHS SCALE WITH THE CELL: ARBOR, PROC_W and PERSIST are the type-mean cell's, and a cell of
+    volume V carries them x (V / VOL)^(1/3) -- the same tree scaled -- so a cell 20% smaller than
+    its type's mean has processes 7% shorter and thinner. (Not in the brief: absolute lengths
+    would hand a small cell's whole volume to its processes.)
+
+    None on a CellType is no processes at all, exactly the same cell as N_PROC 0."""
+
+    N_PROC: P = P(0.0, 12.0, 0.1, 0.0, "n_proc", note="n proc",
+                  comment="expected number of primary processes: the j-th fades in (radius x 0 "
+                          "-> 1) between N_PROC = j and j + 1, so 0 is none, 2.5 two processes and "
+                          "a half-thick third.")
+    ARBOR: P = P(3.0, 150.0, 1.0, 20.0, "arbor", tf="log", note="arbor um",
+                 comment="length of a primary process, um, before its frozen spread exp(0.3 z): "
+                         "9 a macrophage's pseudopod, 70 a Purkinje cell's dendrite.")
+    BRANCH: P = P(0.0, 0.12, 0.005, 0.0, "branch", note="branch /um",
+                  comment="branching probability per um of process (to depth 4, never in a "
+                          "branch's last 15%): 0.035 a pyramidal cell's sparse tree, 0.11 a "
+                          "Purkinje fan. A child turns 35 deg about a frozen axis, runs 0.85 of "
+                          "what its parent had left at 0.8 of its radius. A branch appearing is a "
+                          "discrete event (brief invariant 4).")
+    PROC_W: P = P(0.3, 7.0, 0.05, 1.0, "proc_w", tf="log", note="proc w um",
+                  comment="radius of a primary process at its root, um: 0.7 microglia, 2.4 a "
+                          "macrophage's pseudopod, 6 a branched myocyte's arm.")
+    TAPER: P = P(0.0, 2.5, 0.05, 1.0, "taper", note="taper",
+                 comment="radius decay along a process, r(s) = PROC_W exp(-TAPER s / L), floored at "
+                         "0.4 um: 0 a cylinder, 1 ends at 37% of its root width.")
+    PERSIST: P = P(8.0, 400.0, 1.0, 40.0, "persist", tf="log", note="persist um",
+                   comment="persistence length of a process's walk, um: 14 a wandering "
+                           "pseudopod, 400 straight. Each 1 um step turns by sqrt(2 / PERSIST) "
+                           "x a frozen normal.")
+    POLARITY: P = P(0.0, 5.0, 0.1, 0.0, "polarity", note="polarity",
+                    comment="pull of the processes toward +-e1 (the cell's long axis): 0 they leave "
+                            "in all directions, 4 a bipolar fibroblast's two tails off its ends. "
+                            "With a skeleton they also root at its ends.")
+    PLANAR: P = P(0.0, 0.98, 0.01, 0.0, "planar", note="planar",
+                  comment="confinement of the processes to the cell's e1-e2 plane (body z-x): the "
+                          "e3 (body y) part of every direction x (1 - PLANAR). 0.97 a Purkinje "
+                          "cell's flat fan.")
+    LEAD: P = P(1.0, 3.0, 0.01, 1.0, "lead", note="lead",
+                comment="process 0 as the dominant one: its length x LEAD, persistence x 4, radius x "
+                        "LEAD_W, direction LEAD_DIR. Switched on over 1 <= LEAD <= 1.01 (a steep "
+                        "ramp, not the brief's hard LEAD > 1, so it stays continuous): 2.6 a "
+                        "pyramidal cell's apical dendrite, 1.01 a branched myocyte's one arm at "
+                        "its own length.")
+    LEAD_W: P = P(1.0, 2.0, 0.05, 1.0, "lead_w", note="lead w",
+                  comment="radius factor of the lead process (1.8 an apical dendrite).")
+    LEAD_DIR: tuple = (P(-1.0, 1.0, 0.05, 1.0, "lead e1"), P(-1.0, 1.0, 0.05, 0.0, "lead e2"),
+                       P(-1.0, 1.0, 0.05, 0.0, "lead e3"))
+
+
+PLACEMENTS = ("random", "lattice", "ring")
+
+
+@dataclass
+class CellPlacement(ParamHolder):
+    """HOW A TYPE'S CELLS SIT RELATIVE TO EACH OTHER, the positional companion of
+    CellGeometry.ALIGN (which only turns them): scattered, on a grid, or in rings (Max,
+    2026-11-30). A property of the TYPE, not of the compartment it is spawned in -- myocytes stand
+    in rows wherever they are, fibroblasts scatter, smooth muscle wraps in layers -- so two types
+    sharing one compartment can be ordered differently (a myocyte lattice with fibroblasts strewn
+    between). The compartment lends the geometry the order refers to: its frame for the lattice
+    rows, its boundary for the rings (geometry.seeding).
+
+      * random -- frozen Poisson seeds, made regular by ORDER x two centroidal (Lloyd) steps;
+      * lattice -- a staggered hexagonal grid in the compartment's cross-section, rows along its
+        axis, one site per cell of the type's share; ORDER sets how little the sites are jittered;
+      * ring -- layers parallel to the compartment's boundary, one cell-thickness apart (a tube
+        wall: concentric rings; a thin layer: its mid-surface): seeds are pulled ORDER of the way
+        onto their layer, then relaxed along it.
+
+    None on a CellType means CellPlacement() -- random at ORDER 0.5."""
+
+    ARRANGE: str = "random"          # one of PLACEMENTS; str, so theta never sees it
+    ORDER: P = P(0.0, 1.0, 0.05, 0.5, "order", note="order",
+                 comment="how far the arrangement is realised, 0-1. random: the step of each of "
+                         "the 2 centroidal relaxations (0 = Poisson, 1 = two full Lloyd steps, "
+                         "blue noise). lattice: the jitter is (1 - ORDER) x 0.3 of the spacing "
+                         "(1 = a perfect crystal). ring: the share of the way a seed is pulled "
+                         "onto its layer, and the Lloyd step along it. Orthogonal to ALIGN, which "
+                         "turns cells without moving them.")
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.ARRANGE not in PLACEMENTS:
+            raise ValueError(f"CellPlacement.ARRANGE = {self.ARRANGE!r}; use one of "
+                             f"{PLACEMENTS}.")
+
+
+@dataclass
 class CellType(ParamHolder):
     """A cell type is its shape plus HOW MUCH of each panel marker it expresses.
 
@@ -578,6 +771,13 @@ class CellType(ParamHolder):
     # preference for named tissue features, keyed by FEATURE NAME ("S", "ring", ...). A structure
     # publishes features through BaseStructure.features; adding one is a change in ONE place.
     Affinity: dict[str, P] = field(default_factory=dict)
+    # the v4 size (VOL, VOL_CV); None derives it from Geometry.RADIUS (geometry.seeding). LAST, and
+    # None by default, so every existing positional construction and every theta walk is unchanged
+    Shape: "CellShape | None" = None
+    # how the type's cells sit (random / lattice / ring, and how ordered); None = CellPlacement()
+    Placement: "CellPlacement | None" = None
+    # the type's processes (geometry.shape); None = none, the same cell as N_PROC 0
+    Processes: "CellProcesses | None" = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -1588,38 +1788,6 @@ class BaseStructure(ParamHolder):
             float,
         )
 
-    def distance(self, ctx):
-        """This structure's growth metric: the field whose level sets are the shapes it can
-        settle into. """
-        import tissue_structures as ts
-
-        return ts._structure_distance(self, ctx)
-
-    def wall_fraction(self):
-        """Fraction of the territory that is claimed (nothing leaks in), but is NOT tissue and
-        does not spend the coverage budget (for example inside of a Vessel).
-        """
-        return 0.0
-
-    def interior(self, ctx):
-        """A voxel mask of territory that is claimed but is not tissue, or None. 
-        """
-        return None
-
-    def director(self, ctx):
-        """The director this structure prescribes for its cells, as (x, y, z) components over the
-        (z, y, x) volume. The default points along the metric the body actually grew under.
-        """
-        import tissue_structures as ts
-
-        return ts._director_ordered(self, ctx)
-
-    def features(self, ctx):
-        """Named scalar fields this structure publishes for cell typing (keyed on by
-        CellType.Affinity) and for plotting.
-        """
-        return {}
-
 
 @dataclass
 class Ordered(BaseStructure):
@@ -1713,28 +1881,6 @@ class Vasculature(BaseStructure):
         circumferential in the wall plane, this tilts that axis \
         toward the duct's own axis. ",
     )
-
-    # ring-feature width, as a fraction of the wall's own thickness
-    _RING_W = 0.5
-
-    def wall_fraction(self):
-        return float(self.WALL_IN.v)
-
-    def interior(self, ctx):
-        """The lumen: the core of the territory, inside the wall.
-        """
-        ctx.require("dist_raw", "level", "territory")
-        return ctx.territory & (ctx.dist_raw <= float(self.WALL_IN.v) * ctx.level)
-
-    def director(self, ctx):
-        import tissue_structures as ts
-
-        return ts._director_vessel(self, ctx)
-
-    def features(self, ctx):
-        import tissue_structures as ts
-
-        return {"ring": ts._lumen_ring(self, ctx)}
 
 
 @dataclass
@@ -1851,6 +1997,193 @@ class TissueArchitecture(ParamHolder):
             assert isinstance(s, BaseStructure), (
                 f"{type(s)} is not a tissue structure -- subclass BaseStructure."
             )
+
+
+# v4 compartment recipes (brief Stage 1a). A COMPARTMENT is a region -- the background, a bundle, a
+# tube wall layer, a lobule interior or septum -- and its RECIPE says what it spawns: which types in
+# which shares, how much of it is cells (the rest is matrix), how sharp its spawning edge is, and
+# what the matrix is made of. Phase 3 runs on class defaults plus the heart preset (config.HEART); recipe
+# priors come with the theta schema (Phase 11/12), so none of these is in theta yet.
+MIX_P = P(0.0, 1.0, 0.01, 0.0, "mix", note="mix",
+          comment="one cell type's share of a compartment's CELLS (pi_k,t), before "
+                  "normalisation over the types the recipe names.")
+ORIENT_RULES = ("director", "axial", "circumferential", "radial", "normal", "random")
+
+
+@dataclass
+class MatrixRecipe(ParamHolder):
+    """What a compartment's matrix is made of. Carried from Phase 3 on, read from Phase 7 (collagen
+    LIC field, GAG, plasma); until then matrix is simply the voxels no cell owns."""
+
+    COLLAGEN: P = P(0.0, 1.0, 0.01, 0.1, "collagen", note="collagen",
+                    comment="collagen volume fraction of the matrix; 0 a myxoid or empty "
+                            "interstitium, 0.6 a fibrous septum.")
+    FILL: P = P(0.0, 1.0, 0.01, 0.5, "fill", note="fill",
+                comment="quantile of the fibre field the collagen occupies: low = a few thick "
+                        "bundles, high = a felt. Orthogonal to COLLAGEN.")
+    GAG: P = P(0.0, 1.0, 0.01, 0.1, "gag", note="gag",
+               comment="ground-substance (glycosaminoglycan) density between the fibres; myxoid "
+                       "blue-grey in H&E.")
+    PLASMA: P = P(0.0, 1.0, 0.01, 0.0, "plasma", note="plasma",
+                  comment="plasma protein density; lumens and oedema.")
+
+
+@dataclass
+class Recipe(ParamHolder):
+    """What a compartment SPAWNS: which types in which shares (Mix), how many (PACK), which way
+    they point (ORIENT), how sharply its spawning stops at its edge (BORDER_UM), the sheath around
+    its cells (ENDO_UM) and the matrix between them. How the cells are ordered is their TYPE's
+    (CellType.Placement), not the compartment's.
+
+    A COMPARTMENT IS WHERE CELLS ARE BORN, NOT A CONTAINER (Max, 2026-11-30): its cells are seeded
+    inside it and then compete for space with every other cell of the tissue, so where two
+    compartments meet the boundary is simply the cells of one next to the cells of the other --
+    never a cut through them. No kind is a wall (Max, 2026-12-02).
+
+    COUNT FOLLOWS VOLUME: N = PACK |C| / sum_t pi_t VOL_t, and every target is scaled so the
+    targets sum to exactly PACK |C|. PACK is the volume held by cells AFTER the endomysial sheath
+    is carved out (Max, 2026-11-29): the targets are inflated by the sheath before the solve."""
+
+    ORIENT: str = "director"         # one of ORIENT_RULES: the cells' e1 rule (brief Stage 1b)
+    PACK: P = P(0.05, 1.0, 0.01, 0.75, "pack", note="pack",
+                comment="share of the compartment's volume dealt to its cells; the rest is "
+                        "matrix. 1 is confluent (the slowest solve). Orthogonal to VOL (size) and "
+                        "to the types' ORDER. Heart muscle 0.85-0.95, loose stroma 0.3-0.5.")
+    BORDER_UM: P = P(0.0, 50.0, 0.5, 0.0, "border um", note="border um",
+                     comment="width of the compartment's spawning edge, um: the chance that a "
+                             "cell here is one of ITS cells falls from 1 to 0 across a band this "
+                             "wide centred on its boundary, while the compartment beneath it "
+                             "takes over, so their cells intermix over the band. 0 = the sharpest "
+                             "edge the soft births allow (a 1.5 um ramp, seeding.BIRTH_EDGE_UM): a "
+                             "clean line of one tissue's cells against the other's, as an "
+                             "endothelium lines its lumen; 15 = a ragged edge a cell wide, as "
+                             "a muscle bundle frays into its stroma. Either way the cells are "
+                             "whole: the edge decides only where they are born.")
+    ENDO_UM: P = P(0.0, 3.0, 0.1, 0.0, "endo um", note="endo um",
+                   comment="endomysial sheath, um: voxels within ENDO_UM / 2 of a cell-cell "
+                           "interface become matrix. 0 = none. Heart 0.5-2. Below the 1.3 um "
+                           "solve voxel only the block evaluation resolves it.")
+    MATRIX_BIAS: P = P(0.0, 1.0, 0.05, 0.0, "matrix bias", note="m bias",
+                       comment="pull of the matrix toward tubes and septa, as a fraction of the "
+                               "compartment's mean target weight: m(x) = -MATRIX_BIAS w_bar "
+                               "exp(-d / MATRIX_BIAS_UM). Moves WHERE the matrix is, never how "
+                               "much (that is PACK). 0 (default) = matrix wherever cells leave it.")
+    MATRIX_BIAS_UM: P = P(0.5, 30.0, 0.5, 5.0, "m bias um", tf="log", note="m bias um",
+                          comment="decay length of MATRIX_BIAS, um (the brief's lambda).")
+    Mix: dict = field(default_factory=dict)
+    Matrix: MatrixRecipe = field(default_factory=MatrixRecipe)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.ORIENT not in ORIENT_RULES:
+            raise ValueError(f"Recipe.ORIENT = {self.ORIENT!r}; use one of {ORIENT_RULES}.")
+        self.Mix = {k: _as_p(MIX_P, v, f"Recipe.Mix.{k}") for k, v in (self.Mix or {}).items()}
+
+
+@dataclass
+class TubeRecipe(ParamHolder):
+    """A vessel as a tube compartment: a centreline walk with a lumen and wall layers at fixed
+    depths -- lumen | endothelium | internal elastic lamina | media | adventitia -- each a shell of
+    the depth past the lumen surface (brief Stage 1a). It REPLACES Vasculature's carving.
+
+    A VESSEL IS A CELLULAR PROBABILITY FIELD, NOT A GEOMETRIC WALL (Max, 2026-12-02: "the second
+    option"; "in no z plane should it look as cleanly defined" as the circular tube did). The
+    layers say only where each layer's cells are BORN (Recipe, seeding); the cells are free, so the
+    lumen's edge is the endothelium's own faces, the line between endothelium and media is where
+    those cells meet, and nothing in the labels is a cylinder. The cross-section itself is an oval
+    with a rough edge that changes along the vessel (OVAL, LUMEN_ROUGH) and the wall is thicker on
+    one side (WALL_CV). The lumen spawns no cells and is not tissue; the lining bulges into it as
+    far as its cells are thick, so a lumen stays open by the lining's own flatness (an oblate
+    endothelial type, ORIENT 'radial'). The IEL band spawns no cells either, and its elastin is
+    laid on the endothelium's abluminal faces (geometry.matrix.lamina_sheet), so it is as wavy as
+    they are. Until 2026-12-02 the IEL was a hard wall at a fixed depth of a circular tube."""
+
+    R_UM: P = P(1.5, 75.0, 0.5, 8.0, "lumen um", tf="log", note="lumen um",
+                comment="mean lumen radius, um: 3 a capillary (those come from the Phase 5 "
+                        "second pass), 8-25 an arteriole, 50+ an artery.")
+    R_WOBBLE: P = P(0.0, 0.5, 0.01, 0.1, "lumen wobble", note="lumen wob",
+                    comment="relative SD of the lumen radius along the centreline, correlated "
+                            "over R_CORR_UM; 0 a perfect cylinder (the brief's r(s)).")
+    R_CORR_UM: P = P(5.0, 500.0, 1.0, 40.0, "lumen corr um", tf="log", note="lumen corr",
+                     comment="correlation length along the centreline of the radius wobble and "
+                             "of the cross-section's shape (OVAL, LUMEN_ROUGH, WALL_CV), um.")
+    OVAL: P = P(0.0, 0.6, 0.01, 0.15, "lumen oval", note="lumen oval",
+                comment="SD of the log-radius's second harmonic round the vessel (its cos and "
+                        "sin coefficients each): how oval the cross-section is, as a fixed or "
+                        "partly collapsed vessel is. Its amplitude A is Rayleigh of scale OVAL, "
+                        "the aspect exp(2 A): median 1.42 at 0.15, 2.2 at 0.35. 0 = round. "
+                        "Orthogonal to R_WOBBLE (along the vessel) and LUMEN_ROUGH (finer).")
+    LUMEN_ROUGH: P = P(0.0, 0.3, 0.01, 0.05, "lumen rough", note="lumen rough",
+                       comment="SD of the log-radius in harmonics 3-8 round the vessel, falling "
+                               "as 1 / k: lobes and dents of the lumen several cells wide. The "
+                               "cells' own shapes add everything finer. 0 = an exact oval.")
+    WALL_CV: P = P(0.0, 0.5, 0.01, 0.2, "wall cv", note="wall cv",
+                   comment="SD of the log wall thickness round the vessel (harmonics 1-3, "
+                           "falling as 1 / k): every layer is exp(+-WALL_CV) thicker on one side "
+                           "than declared, thinner on the other. 0 = concentric layers.")
+    ENDOTHELIUM_UM: P = P(0.3, 5.0, 0.1, 1.5, "endothelium um", note="endoth um",
+                          comment="endothelial layer thickness, um. Real ~0.5; the default 1.5 "
+                                  "because a 1.3 um solve voxel cannot hold a thinner layer yet. "
+                                  "Distinct from Recipe.ENDO_UM (the endomysium).")
+    IEL_UM: P = P(0.0, 3.0, 0.1, 0.8, "iel um", note="iel um",
+                  comment="internal elastic lamina, um: the thickness of its elastin, laid on "
+                          "the endothelium's abluminal faces, and of the band between "
+                          "endothelium and media where no cell is born. Arterioles ~0.3, "
+                          "arteries 1-10. 0 = none (veins, capillaries).")
+    IEL_WAVE: P = P(0.0, 5.0, 0.05, 0.8, "iel wave um", note="iel wave",
+                    comment="rms amplitude of the folds of the luminal surface, um: the "
+                            "endothelium and its lamina corrugate into ridges along the vessel, "
+                            "fading out through the inner media. ~0.5 at physiological size, "
+                            "4-5 constricted (immersion-fixed FFPE arterioles are contracted). "
+                            "0 = no folds.")
+    IEL_WAVE_UM: P = P(2.0, 40.0, 0.5, 5.0, "iel wave spacing", tf="log", note="iel wave sp",
+                       comment="spacing of those folds round the vessel, um: 4-5 in arterioles "
+                               "(~18 round a 25 um lumen), tens of um in large arteries.")
+    MEDIA_UM: P = P(0.0, 80.0, 0.5, 8.0, "media um", note="media um",
+                    comment="media thickness, um (smooth muscle, circumferential). 0 = no media.")
+    ADVENT_UM: P = P(0.0, 120.0, 0.5, 10.0, "advent um", note="advent um",
+                     comment="adventitia thickness, um (fibroblasts; collagen-rich from Phase 7).")
+    PERSIST_UM: P = P(10.0, 5000.0, 1.0, 400.0, "persist um", tf="log", note="persist um",
+                      comment="centreline persistence length, um: t_{n+1} = normalise(t_n + "
+                              "sqrt(ds / L_p) xi), so <t_0 . t_s> = exp(-s / L_p) in 3D (the "
+                              "brief's sqrt(2 ds / L_p) is the 2D coefficient and halves it; "
+                              "measured by the compartments build, 2026-11-29). 5000 is "
+                              "effectively straight; the outer wall is clamped so it never folds.")
+    Layers: dict = field(default_factory=lambda: {
+        "endothelium": Recipe(ORIENT="axial", PACK=0.9),
+        "media": Recipe(ORIENT="circumferential", PACK=0.85),
+        "adventitia": Recipe(ORIENT="axial", PACK=0.45, BORDER_UM=10.0)})
+
+
+@dataclass
+class LobuleRecipe(ParamHolder):
+    """Lobules or fascicles: a coarse volume-exact partition of a HOST region (the tissue, or a
+    bundle) into lobules of LOBULE_UM, each wrapped in a septum sheet SEPTUM_UM thick (brief
+    Stage 1a). Interiors inherit the host's frame (fascicles follow the bundle director)."""
+
+    HOST: str = "bundle"             # 'tissue' or 'bundle'
+    LOBULE_UM: P = P(50.0, 500.0, 1.0, 80.0, "lobule um", tf="log", note="lobule um",
+                     comment="equivalent-sphere diameter of one lobule / fascicle, um (brief: "
+                             "50-500); it sets the count from the host volume.")
+    LOBULE_CV: P = P(0.0, 0.5, 0.01, 0.2, "lobule cv", note="lobule cv",
+                     comment="volume CV of the lobules.")
+    SEPTUM_UM: P = P(0.5, 30.0, 0.5, 4.0, "septum um", note="septum um",
+                     comment="septum thickness, um: the band within SEPTUM_UM / 2 of a lobule "
+                             "interface.")
+    Interior: Recipe = field(default_factory=lambda: Recipe(PACK=0.9))
+    Septum: "Recipe | None" = None   # None = cell-free septa
+
+
+@dataclass
+class Recipes(ParamHolder):
+    """Every compartment kind's recipe for one world (world["RECIPES"]). Glass, lumens and the IEL
+    hold no cells and have none. Lobule = None: no lobules."""
+
+    Background: Recipe = field(default_factory=lambda: Recipe(ORIENT="director", PACK=0.75))
+    Bundle: Recipe = field(default_factory=lambda: Recipe(ORIENT="director", PACK=0.85,
+                                                         BORDER_UM=10.0))
+    Tube: TubeRecipe = field(default_factory=TubeRecipe)
+    Lobule: "LobuleRecipe | None" = None
 
 
 

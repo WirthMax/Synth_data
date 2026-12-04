@@ -1,78 +1,45 @@
-"""v4 Phase 2: the legacy scene packed by the volume-constrained partition instead of the GROW
-tessellation.
+"""The cells as the partition sees them: their cost on a grid, where each may live, and the grids
+the solve and the render block are evaluated on. (The module began as the Phase 2 drop-in that
+packed legacy seeds; that path and the legacy seeding are gone, 2026-11-29, and the v4 scene --
+geometry.scene_v4 -- builds its cells here. The name stays to keep imports stable.)
 
-Everything upstream of the packing is the legacy scene, untouched (scene.seed_scene): the same
-architecture, the same hard-core survivors through the slab, the same types, the same star-shaped
-free cells with their frozen size, orientation and harmonic draws. Only the question "which cell
-owns this voxel" is answered differently. Legacy: the smallest normalised distance d_j(x) up to
-GROW -- so a cell's realised size is set by how far its neighbours are, not by its RADIUS. Here:
-the smallest c_j(x) - w_j, with matrix at cost 0, and the weights solved so every cell has
-EXACTLY its target volume (geometry.partition).
+THE COST IS THE CELL'S SHAPE GRAMMAR (geometry.shape.GrammarCell, Phase 4, 2026-12-04): a
+skeleton swept by a stretched star shape, soft-unioned with its processes, stripped of its size
+-- the free shape {c_j <= w} grows with the weight. A point-skeleton cell without processes is
+exactly the star cell this module costed before (rho / r_hat(phi))^2.
 
-THE COST IS THE LEGACY SHAPE, SQUARED AND STRIPPED OF ITS SIZE: c_j(x) = (rho / r_hat_j(phi))^2,
-rho and phi the cell's un-stretched body-frame radius and direction (scene.body_frame) and r_hat_j
-its spherical-harmonic boundary normalised to unit volume. The free shape {c_j <= w} is then the
-legacy star shape scaled to radius sqrt(w), of volume (4/3) pi w^(3/2) whatever the cell's
-roughness or elongation -- size lives in the weight only, as in the v4 shape grammar, and
-R_j^2 d_j^2 is the same number the legacy stamp computes.
+THE CANDIDATE RULE IS PART OF THE OWNERSHIP RULE (`candidates`): a cell is a candidate out to its
+reach (no compartment, tissue mask or wall enters -- compartments say where cells are born, not
+where they may go), and in each voxel's top-k per size class; every grid is evaluated by that same rule (`evaluate`), so coarse and fine differ only by
+sampling.
 
-Targets come from RADIUS: V*_j = (4/3) pi R_j^3, the volume the legacy free shape was always
-normalised to. The legacy prior was never built to make those fit: its spacing, not RADIUS, sets
-the realised size, and over the wide prior sum V* / tissue volume has median 1.10 at 160 px (p90
-5, max 22; measured 2026-11-28). So EVERY TARGET IS SCALED BY ONE kappa = min(1, PACK_DROPIN x
-|support| / sum V*) and each cell's radius by kappa^(1/3) -- the nucleus is fitted to the scaled
-cell, so NUC_FRAC keeps its meaning (decision: Max, 2026-11-28). An under-full tile keeps its
-cells at their RADIUS and the rest is matrix; legacy would have grown them up to GROW instead.
-
-THE DOMAIN IS THE WHOLE SEEDED SLAB, laterally periodic on the tile. Cells are seeded through a
-slab TG.SLAB thick (scene.seed_positions) and most of them reach the 6-plane block only as caps,
-so their weights cannot be solved on the block. The solve runs on a coarse grid over the slab
-(z open: seeds end there; the support is the block's, extruded through z exactly as the legacy
-seed filter reads it) and the block is then evaluated at its own resolution BY THE SAME
-OWNERSHIP RULE, candidate lists included (see `candidates` for why they are part of the rule).
-The lateral period is the tile (decision: Max, 2026-11-28): legacy seeds only
-cover the tile, so it cannot be larger. The brief wants a period of at least twice the largest
-cell diameter; at 160 px 73% of prior worlds hold a cell longer than half the tile, and such a
-cell is cut at +-P/2 by the minimum image (counted in info["partition"]["n_cut_at_period"]).
-
-What this does NOT do yet (later phases): small cells re-solved on the fine grid (Phase 6 -- at
-the 512 px coarse step of 1.3 um a 4 um lymphocyte is ~30 voxels), the endomysial sheath,
-connectivity repair to the next-best owner (stray pieces become matrix, as in legacy), seed
-relaxation (legacy seeds are only hard-core thinned, so cells in crowded patches reach up to ~3x
-their own long semi-axis for their volume; Phase 3), and a periodic tissue support (the legacy
-support field is smoothed with reflecting edges, so tissue boundaries can step at the seam).
+Grids are unit-agnostic (geometry.domain builds them in um); `Grid.period` is per array axis,
+None for the open z.
 """
-import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 from scipy import ndimage as ndi
+from scipy.spatial import cKDTree
 
-import scene
-from geometry.partition import TopK, assign, solve_weights
+from geometry import kernels
+from geometry import shape as S
+from geometry.partition import TopK, assign
 
-# sum V* never exceeds this share of the tissue: 0.9 leaves a thin interstitium in an over-full
-# tile instead of an exactly confluent one, whose Newton solve is the slowest (~60 steps in 2D)
-PACK_DROPIN = 0.9
 # candidates per voxel: one list, or one per size class when the radii span more than 1.5x (a
 # single list ranked across sizes starves the big cells -- see geometry.partition.TopK)
 K_SINGLE = 16
 K_PAIR = (10, 10)
 # a voxel is offered to a cell out to twice its guessed free shape (d <= 2 at the target weight):
-# a squeezed cell takes its volume where its neighbours leave room, like the legacy GROW ~2
+# a squeezed cell takes its volume where its neighbours leave room
 REACH = 2.0
-# the coarse lateral step is the finest of 1, 2, 4 tile voxels that keeps the slab under this
+# the coarse lateral step is the finest of 1, 2, 4 block voxels that keeps the slab under this
 VOX_BUDGET = 1.2e6
-# "additive": c = rho^2 / r_hat^2, size in the weight (the brief, the default); "normalised":
-# c = d^2 = rho^2 / (R r_hat)^2, size in the metric (legacy's normalised distance; experimental).
-# Under the additive form two cells of one metric meet on a PLANE, and a small seed inside a big
-# cell's free shape needs a weight near the big cell's to keep its seed, so its free shape spills
-# far into the matrix wherever the candidate rule does not stop it: evaluated WITHOUT that rule,
-# small cells went up to +1776% off target (random seeds, PACK 0.75) against 0.5% for the
-# normalised form. With the rule part of ownership (see `candidates`) the two measure alike --
-# coarse -> fine and on five legacy worlds -- except that the normalised form failed to converge
-# on one over-full legacy world (1115 cells, kappa 0.44). Kept for the shape comparison only.
-COST_FORM = "additive"
+# a cell below this many coarse voxels is not resolved by the solve grid: no volume floor, and it
+# does not decide whether a solve is accepted (geometry.partition.solve_weights). At 512 px the
+# legacy worlds put 85-100% of cells below the brief's R_eq >= 4 h_c and their median at 12-60
+# coarse voxels (smoke test, 2026-11-29)
+RESOLVE_VOXELS = 8.0
 
 
 @dataclass
@@ -98,16 +65,18 @@ def block_grid(shape, spacing):
                 period=(None, ny * sy, nx * sx))
 
 
-def coarse_grid(shape, spacing, slab, budget=VOX_BUDGET):
+def coarse_grid(shape, spacing, slab, budget=VOX_BUDGET, step=None):
     """The solve grid: one block plane in z (z is already 4x coarser) through the whole slab, and
     the finest lateral step of 1, 2 or 4 tile voxels that fits the budget (the coarsest if none
-    does). Centred on the block, so for an even plane count its planes coincide with the block's."""
+    does) -- or `step` itself when given. Centred on the block, so for an even plane count its
+    planes coincide with the block's."""
     nz, ny, nx = shape
     sz, sy, sx = spacing
     Nz = max(int(np.ceil(float(slab) / sz)), 1)
     h = 4
-    for cand in (1, 2, 4):
-        if ny % cand == 0 and nx % cand == 0 and Nz * (ny // cand) * (nx // cand) <= budget:
+    for cand in ((int(step),) if step is not None else (1, 2, 4)):
+        if ny % cand == 0 and nx % cand == 0 and (
+                step is not None or Nz * (ny // cand) * (nx // cand) <= budget):
             h = cand
             break
     return Grid(shape=(Nz, ny // h, nx // h), spacing=(sz, h * sy, h * sx),
@@ -115,32 +84,117 @@ def coarse_grid(shape, spacing, slab, budget=VOX_BUDGET):
                 period=(None, ny * sy, nx * sx))
 
 
-@dataclass
-class StarCell:
-    """One legacy cell as the partition sees it: where it is, how it is turned and stretched, its
-    unit-volume boundary, and its target volume (lateral voxels^3)."""
-    centre: np.ndarray      # world (x, y, z), lateral voxels
-    rot: np.ndarray
-    elong: float
-    r_unit: object          # scene.Boundary normalised to (4/3) pi
-    r_max: float            # its largest radius over directions, for the reach box
-    target: float
-    group: int = 0
-    scale2: float = 1.0     # 1 (additive cost) or R_eq^2 (normalised cost), see COST_FORM
-    reach: float = 2.0      # the reach its candidates were offered at (candidates() widens it)
+def tube_cell_chart(key, at, s0, th0, rho0, d0, t0, ec0, er0):
+    """A tube-wall cell's chart: the tube's coordinates at its seed -- arc length s0, angle th0,
+    radius rho0, depth d0 = rho0 - r(s0) -- with the axial, circumferential and radial unit
+    vectors there, and `at`, pts -> (s, theta, d) of the tube anywhere (NaN where the chart does
+    not reach). `key` names the tube, so a grid's precomputed chart (chart fields) can stand in
+    for `at`."""
+    return dict(key=key, at=at, s0=float(s0), th0=float(th0), rho0=float(rho0), d0=float(d0),
+                T0=np.asarray(t0, np.float64), C0=np.asarray(ec0, np.float64),
+                E0=np.asarray(er0, np.float64))
 
 
-def cell_cost(cell, pts_xyz):
-    """c(x) = (rho / r_hat(phi))^2 at world points (..., 3) (x, y, z). Minimum image is the
-    caller's job (patch() hands out unwrapped coordinates)."""
-    rho, phi = scene.body_frame(pts_xyz, rot=cell.rot, centre=cell.centre, elong=cell.elong)
-    return (rho / np.maximum(cell.r_unit(phi), 1e-6)) ** 2 / np.float32(cell.scale2)
+def developed(cell, s, th, d):
+    """World points that stand in, for a tube-wall cell, for points of tube coordinates (s, theta,
+    d): its seed plus the DEVELOPED displacement (s - s0) t0 + rho0 wrap(theta - th0) e_c0 + (d -
+    d0) e_r0 -- the wall unrolled flat about the seed. A shape straight in it wraps around the
+    vessel in the world: a circumferential smooth muscle cell follows the ring, a flat endothelial
+    cell the curve of its lumen. Exact at the seed's radius, stretched by rho / rho0 off it; the
+    depth d (not rho) makes a wobbling lumen's layers flat too. NaN coordinates (beyond the chart)
+    stay NaN, which the cost turns into +inf."""
+    ch = cell.chart
+    dth = np.mod(np.asarray(th, np.float64) - ch["th0"] + np.pi, 2.0 * np.pi) - np.pi
+    D = (np.asarray(s, np.float64) - ch["s0"])[:, None] * ch["T0"] \
+        + (ch["rho0"] * dth)[:, None] * ch["C0"] \
+        + (np.asarray(d, np.float64) - ch["d0"])[:, None] * ch["E0"]
+    return (np.asarray(cell.centre, np.float64) + D).astype(np.float32)
+
+
+def _extent_along(cell, w, v):
+    """How far the body's free shape {c_body <= w} reaches from its centre along the world unit
+    direction v, both ways: the skeleton's reach plus the swept ellipsoid's support (the wobble at
+    its largest). A wall cell's processes are not included (none of the vessel archetypes has
+    any)."""
+    vb = np.asarray(cell.rot, float).T @ np.asarray(v, float)
+    e = S.body_half_axes(cell, w)
+    return float(np.abs(S._skeleton_points(cell) @ vb).max() + np.sqrt(((vb * e) ** 2).sum()))
+
+
+def _dev_extent(cell, w):
+    """How far along the tube (Es), round it (Ec, arc length at the seed's radius) and across it
+    (Ed) a wall cell's free shape {c <= w} reaches in its developed coordinates: its extent along
+    t0, e_c0 and e_r0 -- the same bound the straight box takes along the world axes."""
+    ch = cell.chart
+    return tuple(_extent_along(cell, w, ch[k]) for k in ("T0", "C0", "E0"))
+
+
+def _charted_cost(cell, s, th, d, w=None):
+    """A wall cell's cost on its developed displacement; +inf beyond the chart (NaN) and -- when
+    w is given -- wherever the developed displacement leaves the box of {c <= w} (_dev_extent),
+    which is decided on the cheap coordinates before the full cost is evaluated."""
+    out = np.full(len(s), np.inf, np.float32)
+    s = np.asarray(s, np.float32)
+    d = np.asarray(d, np.float32)
+    ch = cell.chart
+    ok = np.isfinite(s) & np.isfinite(d)
+    if w is not None:
+        es, ec, ed = _dev_extent(cell, w)
+        ok &= (np.abs(s - np.float32(ch["s0"])) <= es) & (np.abs(d - np.float32(ch["d0"])) <= ed)
+        th = np.asarray(th, np.float32)
+        dth = np.mod(th - np.float32(ch["th0"]) + np.float32(np.pi), np.float32(2.0 * np.pi)) \
+            - np.float32(np.pi)
+        ok &= np.abs(dth) * np.float32(ch["rho0"]) <= ec
+    idx = np.flatnonzero(ok)
+    if len(idx):
+        c = np.asarray(S.cost(cell, developed(cell, s[idx], np.asarray(th)[idx], d[idx]),
+                              w_cut=w), np.float32)
+        out[idx] = np.where(np.isfinite(c), c, np.float32(np.inf))
+    return out
+
+
+def cell_cost(cell, pts_xyz, w_cut=None):
+    """The cell's grammar cost c(x) at world points (..., 3) (x, y, z) (geometry.shape.cost; its
+    processes exact up to w_cut) -- for a tube-wall cell (cell.chart) on the developed displacement
+    instead of the straight one. Minimum image is the caller's job (patch() hands out unwrapped
+    coordinates; a chart wraps on its own)."""
+    if cell.chart is None:
+        return S.cost(cell, pts_xyz, w_cut=w_cut)
+    p = np.asarray(pts_xyz, np.float64)
+    s, th, d = cell.chart["at"](p.reshape(-1, 3))
+    return _charted_cost(cell, s, th, d).reshape(p.shape[:-1])
+
+
+def _straight_half_width(cell, w):
+    """(x, y, z) half-widths of the straight free shape {c <= w}, processes included."""
+    return S.half_width(cell, w)
+
+
+# a wall cell's world box: slack for the tube's own bend over the cell's length, um
+_CHART_BOX_PAD_UM = 2.0
 
 
 def half_width(cell, w):
-    """World half-widths (z, y, x) of the box around the free shape {c <= w}."""
-    s = scene._stretch(cell.elong) * np.sqrt(max(float(w), 0.0) * cell.scale2) * cell.r_max
-    hw = np.sqrt(((np.asarray(cell.rot, float) * s[None, :]) ** 2).sum(1))   # (x, y, z)
+    """World half-widths (z, y, x) of the box around the free shape {c <= w}. A tube-wall cell's
+    is bounded in its developed coordinates (_dev_extent: Es along the tube, Ec round it, Ed
+    across): it reaches Es |t0_a| along the tube, and across it the points rho e_r(theta) - rho0
+    e_r0 for theta within Ec / rho0 of its own (at most half a turn) and rho within rho0 +- Ed --
+    sampled, exact for a straight tube -- plus _CHART_BOX_PAD_UM for the tube's own bend. The
+    straight box scaled up by the curvature (2026-11-30, first version) spanned the whole period
+    for a smooth muscle cell and cost 46 of a heart frame's 87 s."""
+    hw = _straight_half_width(cell, w)
+    if cell.chart is not None:
+        es, ec, ed = _dev_extent(cell, w)
+        ch = cell.chart
+        r0 = max(float(ch["rho0"]), 1e-3)
+        a = min(ec / r0, np.pi)
+        th = np.linspace(-a, a, 33)
+        rho = np.array([max(r0 - ed, 0.0), r0 + ed])
+        E0, C0 = np.asarray(ch["E0"], float), np.asarray(ch["C0"], float)
+        v = rho[:, None, None] * (np.cos(th)[None, :, None] * E0 + np.sin(th)[None, :, None] * C0) \
+            - r0 * E0
+        hw = es * np.abs(np.asarray(ch["T0"], float)) + np.abs(v).reshape(-1, 3).max(0) \
+            + _CHART_BOX_PAD_UM
     return hw[::-1]
 
 
@@ -172,82 +226,100 @@ def patch(grid, centre_xyz, hw_zyx):
     return dict(ranges=(zr, yr, xr), gather=gather, pts=pts, cut=cut)
 
 
-def star_cells(tape, S, shape, spacing, L=4, l_min=2):
-    """Every survivor as a StarCell (target (4/3) pi RADIUS^3) and its legacy geometry."""
-    keep, xyz = S["keep"], S["xyz"]
-    dirs = scene.fit_directions()
-    cells, geoms = [], []
-    for n in range(1, len(keep) + 1):
-        i = int(keep[n - 1])
-        g = S["geom_of"](n)
-        r_unit = scene.make_boundary(coeff=tape["sh"][i], R=1.0, kappa=g.ROUGH.v, beta=g.BETA.v,
-                                     L=L, l_min=l_min)
-        cells.append(StarCell(
-            centre=scene.vox_to_world(xyz[i], shape, spacing),
-            rot=scene.rotation_matrix(g.POLAR_DEG.v, g.AZIM_DEG.v, g.ROLL_DEG.v),
-            elong=float(g.ELONG.v), r_unit=r_unit, r_max=1.05 * float(r_unit(dirs).max()),
-            target=4.0 / 3.0 * np.pi * float(g.RADIUS.v) ** 3))
-        geoms.append(g)
-    return cells, geoms
-
-
-def shrink(cells, geoms, kappa):
-    """Scale every target by kappa and every radius by kappa^(1/3) (the cost is size-free, so the
-    cells themselves do not change). The scaled radius can sit below CellGeometry.RADIUS.lo (4
-    voxels) in a crowded tile: it is a record of this realised cell, not a parameter anyone fits,
-    so its P is widened explicitly rather than clipped -- clipping would break sum V* = PACK |C|."""
-    s3 = float(kappa) ** (1.0 / 3.0)
-    out = []
-    for c, g in zip(cells, geoms):
-        r = float(g.RADIUS.v) * s3
-        c.target = 4.0 / 3.0 * np.pi * r ** 3
-        out.append(_with_radius(g, r))
-    return out
-
-
-def _with_radius(g, r):
-    return replace(g, RADIUS=replace(g.RADIUS, v=float(r), lo=min(float(g.RADIUS.lo), float(r))))
-
-
-def coarse_support(sup, grid_c, shape, spacing):
-    """The block's support on the coarse grid: each coarse plane reads the nearest block plane
-    (clipped, i.e. extruded through the slab as scene.seed_scene's seed filter reads it), and a
-    coarse lateral voxel is tissue when at least half of its tile voxels are."""
-    nz, ny, nx = shape
-    Nz, Ny, Nx = grid_c.shape
-    h = ny // Ny
-    zc = grid_c.origin[0] + np.arange(Nz) * grid_c.spacing[0]
-    zi = np.clip(np.round(zc / spacing[0] + (nz - 1) / 2.0).astype(int), 0, nz - 1)
-    s = sup.astype(np.float32).reshape(nz, Ny, h, Nx, h).mean((2, 4)) >= 0.5
-    return s[zi]
+def _box(grid, centre_xyz, hw_zyx):
+    """patch()'s index box without its points: (lo, count) per axis (z, y, x), unwrapped, by
+    patch()'s own rule; None if the box misses the grid."""
+    c_zyx = np.asarray(centre_xyz, float)[::-1]
+    lo_a, cnt_a = [], []
+    for a in range(3):
+        n, s, o, per = grid.shape[a], grid.spacing[a], grid.origin[a], grid.period[a]
+        lo = int(np.ceil((c_zyx[a] - hw_zyx[a] - o) / s))
+        hi = int(np.floor((c_zyx[a] + hw_zyx[a] - o) / s)) + 1
+        if per is None:
+            lo, hi = max(lo, 0), min(hi, n)
+            if hi <= lo:
+                return None
+        elif hi - lo > n:
+            ic = int(np.round((c_zyx[a] - o) / s))
+            lo, hi = ic - n // 2, ic - n // 2 + n
+        lo_a.append(lo)
+        cnt_a.append(hi - lo)
+    return np.array(lo_a, np.int64), np.array(cnt_a, np.int64)
 
 
 def _w_guess(cell):
-    """The weight of the cell's free shape at its target volume."""
-    return (cell.target / (4.0 / 3.0 * np.pi)) ** (2.0 / 3.0) / cell.scale2
+    """The weight of the cell's free shape at the volume its candidate region is sized for."""
+    v = cell.target if cell.key_target is None else cell.key_target
+    return S.weight_for_volume(cell, v)
 
 
-def _offer_region(cell, grid, sup_flat, reach):
-    """Where a cell is a candidate: the tissue voxels with cost <= reach^2 x w_guess, as (flat
-    index, cost) -- or None if its box misses the grid."""
-    w_g = _w_guess(cell)
-    p = patch(grid, cell.centre, half_width(cell, reach ** 2 * w_g))
-    if p is None:
+def _region_cost(cell, pts, flat, charts, w_box=None):
+    """A cell's cost at a box's points: straight, or -- a tube-wall cell -- on its chart, read off
+    the grid's precomputed chart field (charts[key] = (s, theta, d) flat over the grid) when there
+    is one, else evaluated at the points. `w_box` is the weight the points were gathered for; the
+    processes are exact up to it."""
+    if cell.chart is not None and charts is not None and cell.chart["key"] in charts:
+        s, th, d = charts[cell.chart["key"]]
+        return np.ascontiguousarray(_charted_cost(cell, s[flat], th[flat], d[flat], w=w_box),
+                                    np.float32)
+    return np.ascontiguousarray(np.asarray(cell_cost(cell, pts, w_cut=w_box), np.float32).ravel())
+
+
+def _box_pts(grid, box):
+    return kernels.box_points(box[0], box[1], np.asarray(grid.origin, np.float64),
+                              np.asarray(grid.spacing, np.float64),
+                              np.asarray(grid.shape, np.int64))
+
+
+def region_points(cell, grid, W):
+    """The grid points a cell's free shape {c <= W} can cover, as (pts (n, 3) float32 x, y, z
+    unwrapped about the cell, flat (n,) int64), or None if none lies on the grid: the box round
+    the whole shape -- or, for a straight cell with processes, the box round its BODY plus one
+    small box round each process segment, deduplicated, so a neuron's 100 um arbor costs its
+    segments' voxels instead of the 100 um cube round them. A tree spanning more than the period
+    keeps the first image of a voxel."""
+    segs = getattr(cell, "segs", None)
+    if segs is None or cell.chart is not None:
+        box = _box(grid, cell.centre, half_width(cell, W))
+        if box is None:
+            return None
+        pts, flat = _box_pts(grid, box)
+        return pts.reshape(-1, 3), flat
+    boxes = [_box(grid, cell.centre, S.body_half_width(cell, W)[::-1])]
+    lo, hi = S.segment_boxes(cell, W)
+    for l, h in zip(lo, hi):
+        boxes.append(_box(grid, 0.5 * (l + h), (0.5 * (h - l))[::-1]))
+    parts = [_box_pts(grid, b) for b in boxes if b is not None]
+    if not parts:
         return None
-    c = cell_cost(cell, p["pts"]).ravel()
-    zr, yr, xr = p["ranges"]
-    flat = np.ravel_multi_index(np.meshgrid(zr % grid.shape[0], yr % grid.shape[1],
-                                            xr % grid.shape[2], indexing="ij"), grid.shape).ravel()
-    ok = (c <= reach ** 2 * w_g)
-    if sup_flat is not None:
-        ok &= sup_flat[flat]
-    return flat[ok], c[ok]
+    pts = np.concatenate([q.reshape(-1, 3) for q, _ in parts])
+    flat = np.concatenate([f for _, f in parts])
+    flat, first = np.unique(flat, return_index=True)
+    return pts[first], flat
 
 
-def candidates(cells, grid, sup_c, k):
-    """(c0, nb) over every voxel of the solve grid: each cell offered the tissue voxels within its
-    reach (cost <= reach^2 x its target-size weight w_g), every voxel keeping the k best per size
-    class by c - w_g (geometry.partition.TopK).
+def _offer_region(cell, grid, reach, charts=None):
+    """Where a cell is a candidate, as (flat index, cost) -- or None if its box misses the grid:
+    the voxels with cost <= reach^2 x w_guess. No compartment, tissue mask or wall enters: glass,
+    lumens and the neighbouring tissue are all open to the cell, and only its shape and its
+    neighbours stop it. `charts` ({tube key: (s, theta, d) flat over this grid},
+    geometry.compartments.chart_fields) lets a tube-wall cell read its chart off the grid."""
+    if kernels.box_points is None:
+        raise ImportError("geometry.dropin needs numba (geometry.kernels.box_points) to offer the "
+                          "grammar cells' regions. Install it: conda install -n synmac numba")
+    W = reach ** 2 * _w_guess(cell)
+    r = region_points(cell, grid, W)
+    if r is None:
+        return None
+    pts, flat = r
+    c = _region_cost(cell, pts, flat, charts, w_box=W)
+    return kernels.region_select(c, flat, np.float32(W))
+
+
+def candidates(cells, grid, k, charts=None):
+    """(c0, nb) over every voxel of the solve grid: each cell offered the voxels within its
+    reach (cost <= reach^2 x its target-size weight w_g), every voxel keeping the k best
+    per size class by c - w_g (geometry.partition.TopK).
 
     THE CANDIDATE RULE IS PART OF THE OWNERSHIP RULE, not an acceleration: wherever a cell's reach
     or a voxel's top-k binds at the solution, an argmin over ALL cells gives a different cell
@@ -256,19 +328,18 @@ def candidates(cells, grid, sup_c, k):
     So every grid is evaluated with this same rule (`evaluate`), and coarse vs fine differs only
     by sampling.
 
-    The reach WIDENS PER CELL, REACH -> 3 -> 4, until the tissue it covers holds 1.5x the cell's
-    target: a cell at the edge of the support, or of a lumen, otherwise has fewer candidate voxels
-    than volume to place and cannot converge (measured: one cell of 69 at 77% of its target). A
-    cell still short at 4x gets its target cut to 2/3 of what it can reach -- the only place the
-    drop-in changes a target cell by cell. Each cell's reach is stored on it for `evaluate`.
-    Returns (c0, nb, targets, n_widened, n_clipped)."""
+    The reach WIDENS PER CELL, REACH -> 3 -> 4, until the voxels it covers hold 1.5x the cell's
+    target: a cell cut off by the slab's open z face otherwise has fewer
+    candidate voxels than volume to place and cannot converge (measured: one cell of 69 at 77% of
+    its target). A cell still short at 4x gets its target cut to 2/3 of what it can reach -- the
+    only place the partition changes a target cell by cell. Each cell's reach is stored on it for
+    `evaluate`. `charts` (geometry.compartments.chart_fields on this grid) serves the tube-wall cells' charts. Returns (c0, nb, targets, n_widened, n_clipped)."""
     top = TopK(int(np.prod(grid.shape)), k)
-    sup_flat = sup_c.ravel()
     targets = np.array([c.target for c in cells], float)
     n_wide = n_clip = 0
     for j, cell in enumerate(cells):
         for reach in (REACH, 1.5 * REACH, 2.0 * REACH):
-            r = _offer_region(cell, grid, sup_flat, reach)
+            r = _offer_region(cell, grid, reach, charts)
             if r is None:
                 break
             room = float(len(r[0])) * grid.dv
@@ -286,16 +357,52 @@ def candidates(cells, grid, sup_c, k):
     return c0, nb, targets, n_wide, n_clip
 
 
-def evaluate(cells, w, grid, support=None, k=K_SINGLE):
+def start_weights(cells, w_g, period_xy):
+    """The solve's starting weights: w0_j = min(w_g_j, 0.5 x min over the other seeds k of
+    c_j(x_k)), minimum image across the lateral period (period_xy = (P_x, P_y)).
+
+    EVERY CELL STILL OWNS ITS OWN SEED, the reason the brief starts from equal weights: at x_j a
+    cell's margin is -w_j <= 0, and a neighbour k's margin there is c_k(x_j) - w_k >= c_k(x_j)/2
+    > 0. But a cell with room around it starts at its own target size instead of the smallest
+    cell's. The equal start capped at min(w_g) (Phase 2) started a 200-voxel cell of a dense
+    512 px region at 2-9 voxels and the smallest cells at a fraction of one; the Newton step that
+    had to grow the big cells emptied single-voxel cells at every step length, and 11 of the 17
+    solves that failed in the 2026-11-29 smoke test stopped within 1-3 steps (fix A, approved by
+    Max the same day). Crowded cells still start small: the start is limited by the nearest seed,
+    and legacy seeds do not know cell sizes."""
+    n = len(cells)
+    w0 = np.array(w_g, float).copy()
+    if n < 2:
+        return w0
+    xyz = np.array([c.centre for c in cells], float)
+    px, py = float(period_xy[0]), float(period_xy[1])
+    zlo = float(xyz[:, 2].min())
+    zspan = float(xyz[:, 2].max()) - zlo
+    # z is open: a box four times the seed span never wraps a pair within a cell's reach
+    pts = np.stack([np.mod(xyz[:, 0], px), np.mod(xyz[:, 1], py), xyz[:, 2] - zlo], 1)
+    tree = cKDTree(pts, boxsize=[px, py, 4.0 * zspan + 1.0])
+    for j, c in enumerate(cells):
+        # only seeds inside the free shape at 2 w_g can pull w0 below w_g
+        near = [k for k in tree.query_ball_point(pts[j], float(np.max(half_width(c, 2.0 * w_g[j]))))
+                if k != j]
+        if not near:
+            continue
+        d = xyz[near] - xyz[j]
+        d[:, 0] -= px * np.round(d[:, 0] / px)
+        d[:, 1] -= py * np.round(d[:, 1] / py)
+        w0[j] = min(w0[j], 0.5 * float(np.min(cell_cost(c, (xyz[j] + d).astype(np.float32)))))
+    return w0
+
+
+def evaluate(cells, w, grid, k=K_SINGLE, charts=None):
     """Ownership on ANY grid from solved weights, by the solve's own rule: each cell offered at
-    its stored reach, top-k per size class by c - w_g, then argmin of c - w with matrix at 0
-    (geometry.partition.assign). Labels are cell index + 1. Weights solved on one grid are
-    evaluated on another this way -- the two-scale idea; test_partition_resolution measures what
-    it costs in volume. `k` must be the solve's (K_PAIR or K_SINGLE)."""
+    its stored reach, top-k per size class by c - w_g, then argmin of c - w with
+    matrix at 0 (geometry.partition.assign). Labels are cell index + 1. Weights solved on one grid
+    are evaluated on another this way -- the two-scale idea; test_partition_resolution measures
+    what it costs in volume. `k` must be the solve's (K_PAIR or K_SINGLE)."""
     top = TopK(int(np.prod(grid.shape)), k)
-    sup_flat = None if support is None else support.ravel()
     for j, cell in enumerate(cells):
-        r = _offer_region(cell, grid, sup_flat, cell.reach)
+        r = _offer_region(cell, grid, cell.reach, charts)
         if r is not None:
             top.offer(j, r[0], r[1], r[1] - _w_guess(cell), group=cell.group)
     c0, nb = top.arrays(dtype=np.float32)
@@ -344,126 +451,3 @@ def _largest_piece_periodic(labels, nuc_labels):
     return dropped
 
 
-def pack_partition(tape, S, TG, shape, spacing, L=4, l_min=2):
-    """The drop-in for scene._pack_legacy: same inputs, same outputs (labels, nuc_labels, geoms,
-    slices, centres_w, fits, orphan_vox), plus info["partition"] (the solve report),
-    info["periodic_xy"] and info["boxes_uw"] (each cell's territory box in UNWRAPPED block indices,
-    which the appearance pass needs for a cell that crosses the tile edge)."""
-    t0 = time.time()
-    keep, sup = S["keep"], S["sup"]
-    nz, ny, nx = shape
-    labels = np.zeros(shape, np.int32)
-    nuc_labels = np.zeros(shape, np.int32)
-    out = dict(labels=labels, nuc_labels=nuc_labels, geoms={}, slices={}, centres_w={}, fits={},
-               orphan_vox=0, info=dict(periodic_xy=True, boxes_uw={}, partition={}))
-    if not len(keep):
-        return out
-
-    gc = coarse_grid(shape, spacing, TG.SLAB.v)
-    sup_c = coarse_support(sup, gc, shape, spacing)
-    vol_c = float(sup_c.sum()) * gc.dv
-    cells, geoms = star_cells(tape, S, shape, spacing, L=L, l_min=l_min)
-    v0 = np.array([c.target for c in cells])
-    kappa = float(min(1.0, PACK_DROPIN * vol_c / max(v0.sum(), 1e-12)))
-    if kappa < 1.0:
-        geoms = shrink(cells, geoms, kappa)
-    target = np.array([c.target for c in cells])
-    r_eq = (target / (4.0 / 3.0 * np.pi)) ** (1.0 / 3.0)
-    if COST_FORM == "normalised":
-        for c, r in zip(cells, r_eq):
-            c.scale2 = float(r) ** 2
-    elif COST_FORM != "additive":
-        raise ValueError(f"COST_FORM = {COST_FORM!r}; use 'additive' (the brief) or 'normalised'.")
-    scale2 = np.array([c.scale2 for c in cells])
-    split = float(np.exp(np.log(r_eq).mean()))
-    two = r_eq.max() > 1.5 * r_eq.min()
-    for c, r in zip(cells, r_eq):
-        c.group = int(two and r < split)
-    k = K_PAIR if two else K_SINGLE
-    t1 = time.time()
-
-    c0, nb, target, n_wide, n_clip = candidates(cells, gc, sup_c, k)
-    for j in np.flatnonzero(target < np.array([c.target for c in cells])):
-        # a clipped cell's nucleus is fitted to the cell it can actually become
-        geoms[j] = _with_radius(geoms[j], (target[j] / (4.0 / 3.0 * np.pi)) ** (1.0 / 3.0))
-    t2 = time.time()
-    # equal weights, so every cell owns its own seed (the brief's start), but no larger than the
-    # smallest cell's target-size weight: the brief's 0.6 x mean V* / mean slope put every free
-    # shape past its candidate reach, where volume no longer answers to weight, the Hessian saw
-    # only cell-cell faces (which move volume, never shed it), and an over-full start stalled at
-    # 3 steps (measured: realised PACK 0.98 against a target of 0.80)
-    # (normalised: every free shape at half its target size; equal, so each owns its seed too)
-    w_g = (target / (4.0 / 3.0 * np.pi)) ** (2.0 / 3.0) / scale2
-    w_eq = 0.6 * target.mean() / (2.0 * np.pi) if COST_FORM == "additive" else 0.5
-    w0 = np.full(len(cells), min(w_eq, float(w_g.min())))
-    res = solve_weights(c0, nb, target, gc.shape, gc.spacing,
-                        lambda w: 2.0 * np.pi * scale2 ** 1.5 * np.sqrt(np.maximum(w, 1e-9)),
-                        w0=w0, periodic=(False, True, True))
-    del c0, nb
-    # a solve that stopped short beyond twice the brief's acceptance (max(1%, 2 voxels)) is not a
-    # scene: refuse it, so draw_flexible's retry draws another world instead of bundling it
-    miss = np.abs(res["vol"] - target) - 2.0 * np.maximum(0.01 * target, 2.0 * gc.dv)
-    if not res["converged"] and (miss > 0).any():
-        j = int(np.argmax(miss))
-        raise ValueError(
-            f"partition solve did not converge ({res['steps']} steps): cell {j + 1} of "
-            f"{len(cells)} has volume {res['vol'][j]:.0f} for a target of {target[j]:.0f} "
-            f"(w {res['w'][j]:.4g}, target-size w {w_g[j]:.4g}). Re-draw the tile (draw_flexible "
-            f"retries a ValueError), or set geometry.dropin.REACH higher if this repeats.")
-    t3 = time.time()
-
-    # the block at its own resolution, by the solve's own ownership rule
-    gb = block_grid(shape, spacing)
-    w = res["w"]
-    labels[...] = evaluate(cells, w, gb, support=sup, k=k)
-    owners = np.unique(labels[labels > 0])
-    reach_block = []
-    n_cut = 0
-    for j, cell in enumerate(cells):
-        # free shape at the solved weight wider than the tile: cut at +-P/2 by the minimum image
-        hw = half_width(cell, max(min(w[j], cell.reach ** 2 * _w_guess(cell)), 0.0))
-        n_cut += int(2.0 * max(hw[1], hw[2]) > min(gb.period[1], gb.period[2]))
-    for n in owners:
-        j = int(n) - 1
-        cell, g = cells[j], geoms[j]
-        # the territory lies inside both the free shape at w and the reach
-        p = patch(gb, cell.centre, half_width(cell, min(w[j], cell.reach ** 2 * _w_guess(cell))))
-        if p is None:
-            continue
-        f = scene.stamp_cell(tape, int(keep[j]), g, p["pts"], (slice(None),) * 3, cell.centre,
-                             L=L, l_min=l_min, grow=1.0)
-        ix = p["gather"]
-        own = labels[ix] == n
-        nuc_labels[ix] = np.where(own & f["nuc"], n, nuc_labels[ix])
-        out["geoms"][n], out["centres_w"][n], out["fits"][n] = g, cell.centre, f["fit"]
-        out["slices"][n] = tuple(slice(int(r[0]), int(r[-1]) + 1) for r in p["ranges"])
-        reach_block.append(int(n))
-    out["orphan_vox"] = _largest_piece_periodic(labels, nuc_labels)
-
-    # every surviving territory's box in unwrapped block indices, from its own patch
-    for n in reach_block:
-        zs, ys, xs = out["slices"][n]
-        zr, yr, xr = (np.arange(s.start, s.stop) for s in (zs, ys, xs))
-        m = labels[np.ix_(zr, yr % ny, xr % nx)] == n
-        if not m.any():
-            continue
-        iz, iy, ix_ = (np.flatnonzero(m.any(axis=ax)) for ax in ((1, 2), (0, 2), (0, 1)))
-        out["info"]["boxes_uw"][n] = (slice(int(zr[iz[0]]), int(zr[iz[-1]]) + 1),
-                                      slice(int(yr[iy[0]]), int(yr[iy[-1]]) + 1),
-                                      slice(int(xr[ix_[0]]), int(xr[ix_[-1]]) + 1))
-    t4 = time.time()
-
-    err = np.abs(res["vol"] - target) / np.maximum(target, 1e-12)
-    out["info"]["partition"] = dict(
-        n_cells=len(cells), n_in_block=len(out["info"]["boxes_uw"]), kappa=kappa,
-        pack_target=float(target.sum() / max(vol_c, 1e-12)),
-        pack_realised=float(res["vol"].sum() / max(vol_c, 1e-12)),
-        grid=tuple(gc.shape), h_lat=float(gc.spacing[1]), k=k, steps=res["steps"],
-        polish_steps=res["polish_steps"], converged=res["converged"],
-        err_median=float(np.median(err)), err_max=float(err.max()),
-        vox_err_max=float((np.abs(res["vol"] - target) / gc.dv).max()),
-        n_cut_at_period=n_cut, n_reach_widened=n_wide, n_target_clipped=n_clip,
-        orphan_vox=out["orphan_vox"],
-        t_cells=t1 - t0, t_candidates=t2 - t1, t_solve=t3 - t2, t_block=t4 - t3,
-        weights=w, targets=target, volumes=res["vol"])
-    return out

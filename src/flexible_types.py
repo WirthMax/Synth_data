@@ -693,15 +693,14 @@ def sample_background(rng, panel, panel_spec, names_canon, type_names, n_noise_k
       differs per TYPE (`type_level`, lognormal: some cell types are simply more autofluorescent)
       and per cell (`cell_cv`). Channel m shows them mixed by `mix[m]` at its own
       PanelMarker.tissue_bg level -- so unstained channels look alike but not identical.
-    - `matrix`: 1-3 extracellular textures filling the tissue the cells do NOT claim, optionally
-      with a pericellular band `peri` hugging every cell boundary (a basement membrane, the
-      capillary bed between muscle cells). Channel m shows them at `matrix_level[m]`: faint for an
-      ordinary channel (MATRIX_REL x its cell background), bright for an EXTRACELLULAR marker
-      (`panel_spec["ecm"]`), which no cell type expresses.
+    - `ecm` / `ecm_level`: the extracellular matrix (sample_ecm) -- its materials' geometry, which
+      the SCENE builds from the cells and compartments (geometry.matrix.ecm_fields), and each
+      channel's level on each material: faint for an ordinary channel (its autofluorescence,
+      MATRIX_REL x its cell background), bright for an EXTRACELLULAR marker (`panel_spec["ecm"]`),
+      which no cell type expresses and which binds one material.
 
     None of it is theta: nuisance the model has to see through. Keyed by marker NAME so the
     channel permutation cannot misalign it."""
-    from parameter import ClusterNoise, FibreNoise, BlobNoise, NetworkNoise
     wp = cfg.WIDE_PRIOR
     M = panel_spec["M"]
     n_bg = int(rng.integers(wp["n_bg"][0], wp["n_bg"][1] + 1))
@@ -727,26 +726,60 @@ def sample_background(rng, panel, panel_spec, names_canon, type_names, n_noise_k
     type_level = {t: np.exp(sd * rng.standard_normal(n_bg) - 0.5 * sd * sd) for t in type_names}
     mix = {nm: rng.dirichlet(np.full(n_bg, 0.7)) for nm in names_canon}
 
-    n_mat = int(rng.integers(wp["n_matrix"][0], wp["n_matrix"][1] + 1))
-    kinds = (ClusterNoise, FibreNoise, BlobNoise, NetworkNoise)
-    matrix = []
-    for j in range(n_mat):
-        comp = kinds[int(rng.integers(len(kinds)))]()
-        _widen_component(rng, comp, 0)
-        matrix.append(dict(comp=comp, azim=float(rng.uniform(0.0, 180.0)),
-                           peri=(float(rng.uniform(*wp["PERI"])) if rng.random() < wp["p_peri"] else 0.0),
-                           peri_um=_logu(rng, *wp["PERI_UM"])))
-    matrix_level = {}
-    for m, nm in enumerate(names_canon):
-        lv = np.zeros(n_mat)
-        if panel_spec["ecm"][m]:
-            lv[int(rng.integers(n_mat))] = _logu(rng, *wp["ECM_LEVEL"])
-        else:
-            lv = float(panel.Markers[nm].tissue_bg.v) * _logu(rng, *wp["MATRIX_REL"]) \
-                * rng.dirichlet(np.full(n_mat, 0.7))
-        matrix_level[nm] = lv
+    ecm, ecm_level = sample_ecm(rng, panel, panel_spec, names_canon, type_names)
     return dict(markers=markers, cell_cv=cell_cv, type_level=type_level, mix=mix,
-                matrix=matrix, matrix_level=matrix_level)
+                ecm=ecm, ecm_level=ecm_level)
+
+
+def sample_ecm(rng, panel, panel_spec, names_canon, type_names):
+    """The tile's extracellular matrix (geometry/matrix.py): (spec, levels), nuisance.
+
+    `spec` is what the scene builds the matrix's four materials from (geometry.matrix.MATERIALS):
+    which TYPES carry a basement membrane and how strongly (p_bm, a lognormal weight); the
+    interstitial collagen -- its volume share per compartment kind (VF), how it fills and runs
+    (FILL, FIBRE_UM, LENGTH_UM, CRIMP_UM, CRIMP_PERIOD_UM, WRAP_UM, COHERENCE, HELIX_DEG); the ground
+    substance's level per kind and texture; the elastic lamina's level (1) and the share of it
+    its holes take (IEL_HOLES, drawn last). Ranges in cfg.WIDE_PRIOR["ECM"].
+
+    `levels[channel][material]` is each channel's brightness on a fully occupied voxel of each
+    material. An extracellular marker binds one material profile (cfg ECM["MARKERS"]: laminin /
+    collagen IV the basement membrane, collagen I / III the fibres, fibronectin both, elastin the
+    lamina) at ECM_LEVEL; an ordinary channel sees the matrix's autofluorescence at its
+    tissue_bg x MATRIX_REL, shared over the materials by AF_REL x a Dirichlet jitter."""
+    wp = cfg.WIDE_PRIOR
+    E = wp["ECM"]
+
+    def draw(key):
+        lo, hi = E[key]
+        return _logu(rng, lo, hi) if key in E["log_keys"] else float(rng.uniform(lo, hi))
+
+    sd = float(E["BM_SD"])
+    basement = {t: (float(np.exp(sd * rng.standard_normal() - 0.5 * sd * sd))
+                    if rng.random() < E["p_bm"] else 0.0) for t in type_names}
+    collagen = dict(vf={k: float(rng.uniform(*r)) for k, r in E["VF"].items()})
+    for key in ("FILL", "FIBRE_UM", "LENGTH_UM", "CRIMP_UM", "CRIMP_PERIOD_UM", "WRAP_UM",
+                "COHERENCE", "HELIX_DEG"):
+        collagen[key.lower()] = draw(key)
+    gag = dict(level={k: float(rng.uniform(*r)) for k, r in E["GAG"].items()},
+               corr_um=draw("GAG_UM"), s=draw("GAG_S"))
+    spec = dict(basement=basement, collagen=collagen, gag=gag, elastin=dict(level=1.0))
+
+    kinds = list(E["MARKERS"])
+    p_kind = np.array([E["MARKERS"][k][0] for k in kinds], float)
+    MATERIALS = cfg.ECM_MATERIALS
+    af = np.array([E["AF_REL"][m] for m in MATERIALS], float)
+    levels = {}
+    for m, nm in enumerate(names_canon):
+        if panel_spec["ecm"][m]:
+            prof = E["MARKERS"][kinds[int(rng.choice(len(kinds), p=p_kind / p_kind.sum()))]][1]
+            lv = _logu(rng, *wp["ECM_LEVEL"])
+            levels[nm] = {mat: lv * float(prof.get(mat, 0.0)) for mat in MATERIALS}
+        else:
+            rel = float(panel.Markers[nm].tissue_bg.v) * _logu(rng, *wp["MATRIX_REL"])
+            share = rng.dirichlet(np.full(len(MATERIALS), 0.7)) * len(MATERIALS)
+            levels[nm] = {mat: float(rel * af[i] * share[i]) for i, mat in enumerate(MATERIALS)}
+    spec["elastin"]["holes"] = draw("IEL_HOLES")
+    return spec, levels
 
 
 def _widen_detector(rng, det):
@@ -913,7 +946,7 @@ def _build_flexible_world(rng, *, curriculum, dyes, n_noise_kinds, dapi_name, ma
                 # legacy bounds, not the class's: v4 may open a CellGeometry bound (see
                 # cfg.LEGACY_GEOM_BOUNDS) and these draws must not move with it
                 NUC_CORR=float(rng.uniform(*_cfg.LEGACY_GEOM_BOUNDS["NUC_CORR"])),
-                NUC_OFFSET=float(rng.uniform(*_cfg.LEGACY_GEOM_BOUNDS["NUC_OFFSET"])),
+                NUC_POS=float(rng.uniform(*_cfg.LEGACY_GEOM_BOUNDS["NUC_POS"])),
                 RIM=float(rng.uniform(*wp["RIM"])),
                 ALIGN=(1.0 if rng.random() < wp["p_type_aligned"] else float(rng.uniform(0.0, 1.0))))
         geom = CellGeometry(**gk)
@@ -1166,3 +1199,83 @@ def theta_v3_nested(flat):
         "meta": {"K": int(flat["K"]), "M": int(flat["M"]), "present": flat["present"],
                  "channel_order": flat["channel_order"], "channel_offsets": flat["channel_offsets"]},
     }
+
+
+def heart_world(rng_seed, curriculum=None):
+    """The v4 Phase 3 heart preset (config.HEART): a flexible world drawn with exactly five lineage
+    types, those five RESHAPED into the heart archetypes (myocyte, fibroblast, endothelial, smooth
+    muscle, lymphocyte -- in the world's type order) so the panel, the compositions and the hidden
+    background stay the world's own, then one myocardial bundle and one arteriole and the recipes
+    that fill them: myocytes on a lattice in fascicles wrapped by fibroblast septa, an endothelial
+    ring, circumferential smooth muscle, adventitial fibroblasts, and stroma of fibroblasts and
+    lymphocytes. Deterministic in rng_seed. Returns the world dict with RECIPES set."""
+    import dataclasses
+    import copy
+    from parameter import (CellPlacement, CellProcesses, CellShape, LobuleRecipe, Ordered,
+                           Recipe, Recipes, TissueArchitecture, TubeRecipe, Vasculature)
+    cur = dict(curriculum or cfg.curriculum_at(1.0))
+    cur["k_true_range"] = (5, 5)
+    from parameter import Detector
+    # the prior caps a world's types by its expected cellularity and stops a lineage tree that
+    # cannot grow a distinct type, so a sparse draw gives fewer than five (seed 8: one). Such a
+    # draw is replaced by the next of rng_seed's own sequence; attempt 0 is the plain seed, so
+    # every seed that drew five keeps its world
+    for attempt in range(64):
+        rng = np.random.default_rng(rng_seed if attempt == 0 else [rng_seed, attempt])
+        world = build_flexible_world(rng, curriculum=cur, dyes=cfg.DYES,
+                                     detector=Detector(**cfg.DETECTOR))
+        if len(world["TYPES"]) >= 5:
+            break
+    world = copy.copy(world)
+    H = cfg.HEART
+    names = list(world["TYPES"])
+    if len(names) < 5:
+        raise ValueError(f"the heart preset needs 5 types and 64 draws of seed {rng_seed} gave at "
+                         f"most {len(names)}; curriculum k_true_range was forced to (5, 5) -- check "
+                         f"the prior's type cap (build_flexible_world k_cap).")
+    role = dict(zip(("myocyte", "fibroblast", "endothelial", "smc", "lymphocyte"), names))
+    types = dict(world["TYPES"])
+    for r, nm in role.items():
+        a = H["types"][r]
+        ct = copy.copy(types[nm])
+        ct.Geometry = dataclasses.replace(ct.Geometry, ELONG=a["ELONG"], ROUGH=a["ROUGH"],
+                                          NUC_FRAC=a["NUC_FRAC"], NUC_ELONG=a["NUC_ELONG"],
+                                          ALIGN=a["ALIGN"], **a.get("geom", {}))
+        ct.Shape = CellShape(VOL=a["VOL"], VOL_CV=a["VOL_CV"])
+        ct.Processes = CellProcesses(**a["procs"]) if a.get("procs") else None
+        ct.Placement = CellPlacement(ARRANGE=a["ARRANGE"], ORDER=a["ORDER"])
+        types[nm] = ct
+    world["TYPES"] = types
+    b = H["bundle"]
+    world["ARCH"] = TissueArchitecture(Structures=[
+        Ordered(FRAC=b["FRAC"], ASPECT=b["ASPECT"], SIMILARITY=b["SIMILARITY"], FLOW="field"),
+        Vasculature()])
+    world["TG"] = dataclasses.replace(world["TG"], COVER=H["cover"])
+    myo, fib, endo = role["myocyte"], role["fibroblast"], role["endothelial"]
+    world["RECIPES"] = Recipes(
+        Background=Recipe(ORIENT="director", PACK=0.5, Mix={fib: 0.6, role["lymphocyte"]: 0.4}),
+        Bundle=Recipe(ORIENT="director", PACK=H["myo_pack"], ENDO_UM=H["endo_um"],
+                      BORDER_UM=H["bundle_border_um"], Mix={myo: 1.0}),
+        Tube=TubeRecipe(R_UM=H["lumen_um"], ENDOTHELIUM_UM=H["endothelium_um"], Layers={
+            "endothelium": Recipe(ORIENT="radial", PACK=0.9, Mix={endo: 1.0}),
+            "media": Recipe(ORIENT="circumferential", PACK=0.85, Mix={role["smc"]: 1.0}),
+            "adventitia": Recipe(ORIENT="axial", PACK=0.45, BORDER_UM=H["adventitia_border_um"],
+                                 Mix={fib: 1.0})}),
+        Lobule=LobuleRecipe(HOST="bundle", LOBULE_UM=H["lobule_um"], SEPTUM_UM=H["septum_um"],
+                            # a fascicle's edge stays sharp: a soft one would spawn its
+                            # myocytes across the septum into the next fascicle (the spawn fields
+                            # are a soft PRIORITY map: an edge bleeds into what lies beneath it)
+                            Interior=Recipe(ORIENT="director", PACK=H["myo_pack"],
+                                            ENDO_UM=H["endo_um"], Mix={myo: 1.0}),
+                            Septum=Recipe(ORIENT="director", PACK=0.3, Mix={fib: 1.0})))
+    world["HEART_ROLES"] = role
+    if world.get("BG") is not None:
+        # the heart's basement membranes by role, not by the prior's coin: myocytes, endothelium
+        # and smooth muscle carry one; fibroblasts and lymphocytes do not
+        bg = dict(world["BG"])
+        ecm = dict(bg["ecm"])
+        ecm["basement"] = dict(ecm["basement"], **{
+            nm: (1.0 if r in ("myocyte", "endothelial", "smc") else 0.0) for r, nm in role.items()})
+        bg["ecm"] = ecm
+        world["BG"] = bg
+    return world

@@ -2,11 +2,11 @@
 
 `sh_eval_numba(u, c)` computes sum_j c_j Y_j(u) in a single pass per point -- no 21 temporary
 arrays, no per-term dtype casts -- which is the hot path for the per-voxel boundary evaluations
-and the batched nucleus-fit scans in scene.py. Mirrors `_sh_terms`/`sh_eval` exactly for the 21
+and the cell grammar's cost kernel (geometry.shape). Mirrors `_sh_terms`/`sh_eval` exactly for the 21
 coefficients of the (l=2..4) basis.
 
 `_sh_point(x, y, z, c)` is the per-point njit device function underneath: the array `_kernel`
-calls it per element, and the fused offset-budget kernel in scene.py calls it too, so the L=4
+calls it per element, and geometry.shape's cost kernel calls it too, so the L=4
 basis has exactly one definition.
 
 Import guard: if numba is unavailable, `sh_eval_numba` and `_sh_point` are None and scene.py
@@ -85,39 +85,6 @@ try:
         flat = np.ascontiguousarray(u.reshape(-1, 3), np.float32)
         return _kernel(flat, np.ascontiguousarray(c, np.float64)).reshape(shp)
 
-    @njit(cache=True, parallel=True, fastmath=True, nogil=True)
-    def budget_worst_numba(deltas, off, base, rim_eff, c, scale):
-        """Worst-direction containment residual for each offset delta, fused in one pass.
-
-        For each delta: over the n directions, p = delta*off + base[j], normalise, and take the
-        max of (||p|| - scale*exp(SH(p_hat)) + rim_eff[j]). Replaces the (M,n,3) numpy build +
-        norm + boundary eval + max in scene.nuc_offset_budget. float64 throughout: the arrays are
-        tiny (n~1e3, one call per cell) so there is no speed reason to lose precision on the
-        zero-crossing that sets the nucleus offset.
-        """
-        M = deltas.shape[0]
-        n = base.shape[0]
-        out = np.empty(M, np.float64)
-        ox = off[0]; oy = off[1]; oz = off[2]
-        for m in prange(M):
-            d = deltas[m]
-            wmax = -1.0e30
-            for j in range(n):
-                px = d * ox + base[j, 0]
-                py = d * oy + base[j, 1]
-                pz = d * oz + base[j, 2]
-                rho = np.sqrt(px * px + py * py + pz * pz)
-                inv = 1.0 / max(rho, 1e-30)
-                # match the array SH path (sh_eval_numba): float32 direction in, float32 sum out
-                g = np.float32(_sh_point(np.float32(px * inv), np.float32(py * inv),
-                                         np.float32(pz * inv), c))
-                res = rho - scale * np.exp(g) + rim_eff[j]
-                if res > wmax:
-                    wmax = res
-            out[m] = wmax
-        return out
-
 except ImportError:  # numba missing -> scene.py uses its numpy fallback
     sh_eval_numba = None
     _sh_point = None
-    budget_worst_numba = None
